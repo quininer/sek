@@ -223,6 +223,36 @@ where
     }
 }
 
+pub fn visible(c: char) -> Option<char> {
+    fn is_hidden(c: char) -> bool {
+        matches!(c as u32,
+            0xad | 0x61c | 0x180e
+            | 0x200b..=0x200f
+            | 0x202a..=0x202e
+            | 0x2060..=0x2064
+            | 0x2066..=0x206f
+            | 0xfeff
+            | 0xfff9..=0xfffb)
+    }
+
+    if is_hidden(c) {
+        None
+    } else if c.is_control() {
+        Some('\u{FFFD}')
+    } else {
+        Some(c)
+    }
+}
+
+pub fn visible_width(text: &str) -> usize {
+    use unicode_width::UnicodeWidthChar;
+
+    text.chars()
+        .filter_map(visible)
+        .map(|c| c.width().unwrap_or_default())
+        .sum()
+}
+
 impl<F, W> TermTarget for F
 where
     F: Fn() -> W,

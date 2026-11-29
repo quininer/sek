@@ -7,7 +7,7 @@ use crate::ui::layout::{ self, Layout, Axis, Justify };
 use crate::util::RefWriter;
 use crate::util::arena::Id;
 use crate::shell::Shell;
-use crate::ui::render::{ ElementImpl, Fill, LimitAndFill };
+use crate::ui::render::{ ElementImpl, Fill, LimitAndFill, visible, visible_width };
 
 pub struct Editor {
     pub layout: layout::Tree,
@@ -292,7 +292,11 @@ const PATH_LINE: ElementImpl = ElementImpl {
     },
     render: |shell, layout, current, mut term| {
         let path = shell.editor.path_selector.path();
-        queue!(term, style::Print(path.display()))?;
+        queue!(term, style::Print(LimitAndFill(
+            path.to_string_lossy().chars().filter_map(visible),
+            None,
+            usize::MAX
+        )))?;
         *current = layout.range.end;
         Ok(())
     }
@@ -338,7 +342,8 @@ const PATH_SELECTOR: (ElementImpl, ElementImpl, ElementImpl) = {
         let mut iter = list.take(layout.size.1.into()).peekable();
 
         while let Some((hint, entry)) = iter.next() {
-            let name = entry.name();
+            let entry_name = entry.name();
+            let name = entry_name.to_string_lossy();
             rows += 1;
 
             let color = if failed.is_some_and(|failed| failed == entry.path()) {
@@ -367,7 +372,7 @@ const PATH_SELECTOR: (ElementImpl, ElementImpl, ElementImpl) = {
                 cursor::MoveToColumn(layout.range.start.x),
                 style::SetColors(color),
                 style::Print(LimitAndFill(
-                    name.as_encoded_bytes().chars(),
+                    name.chars().filter_map(visible),
                     Some(' '),
                     layout.size.0.saturating_sub(1).into()
                 )),
@@ -446,8 +451,8 @@ const COMPLETE_SELECTOR: ElementImpl = ElementImpl {
                 let idx = (row * selector.column) + column;
                 let hint = selector.cur == idx;
                 let desc = selector.desc.get(idx).map(String::as_str).unwrap_or_default();
-                let comp_width = comp.width();
-                let desc_width = desc.width();
+                let comp_width = visible_width(comp);
+                let desc_width = visible_width(desc);
 
                 let color = if hint {
                     style::Colors::new(style::Color::Black, style::Color::White)
@@ -475,21 +480,28 @@ const COMPLETE_SELECTOR: ElementImpl = ElementImpl {
                 queue!(term, style::SetColors(color))?;
 
                 if comp_limit == comp_width {
-                    queue!(term, style::Print(comp), style::Print(Fill(' ', pad)))?;
+                    queue!(term,
+                        style::Print(LimitAndFill(comp.chars().filter_map(visible), None, comp_limit)),
+                        style::Print(Fill(' ', pad)),
+                    )?;
                 } else {
                     queue!(term,
-                        style::Print(LimitAndFill(comp.chars(), None, comp_limit)),
+                        style::Print(LimitAndFill(comp.chars().filter_map(visible), None, comp_limit)),
                         style::Print("…"),
                     )?;
                 }
 
-                if !desc.is_empty() {
+                if desc_width != 0 {
                     if desc_limit == desc_width {
-                        queue!(term, style::Print('('), style::Print(desc), style::Print(')'))?
+                        queue!(term,
+                            style::Print('('),
+                            style::Print(LimitAndFill(desc.chars().filter_map(visible), None, desc_limit)),
+                            style::Print(')'),
+                        )?
                     } else {
                         queue!(term,
                             style::Print('('),
-                            style::Print(LimitAndFill(desc.chars(), None, desc_limit)),
+                            style::Print(LimitAndFill(desc.chars().filter_map(visible), None, desc_limit)),
                             style::Print('…'),
                             style::Print(')'),
                         )?;
