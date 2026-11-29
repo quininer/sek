@@ -109,13 +109,27 @@ impl PathSelector {
     }
 
     pub fn cd(&mut self, path: &Path) -> anyhow::Result<()> {
-        let lookup = (path == Path::new("."))
-            .then(|| self.current.get().map(|entry| entry.name().into_owned()))
-            .flatten();
-
-        if path != Path::new(".") {
-            self.path = self.path.join(path).canonicalize()?;
+        if path == Path::new(".") {
+            self.reload();
+            return Ok(());
         }
+
+        self.path = self.path.join(path).canonicalize()?;
+
+        self.update_parent();
+        self.current.cd(&self.collator, &self.path, None, &self.filter, true, self.space);
+        self.update_children();
+
+        Ok(())
+    }
+
+    pub fn refresh(&mut self) {
+        self.update_parent();
+        self.reload();
+    }
+
+    fn reload(&mut self) {
+        let lookup = self.current.get().map(|entry| entry.name().into_owned());
 
         self.current.cd(
             &self.collator,
@@ -126,10 +140,7 @@ impl PathSelector {
             self.space
         );
 
-        self.update_parent();
         self.update_children();
-
-        Ok(())
     }
 
     pub fn up(&mut self) {

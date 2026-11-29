@@ -478,7 +478,7 @@ impl Editor {
                         self.path_selector.set_glob(Some(glob::Pattern::new(cmd)?));
                     }
 
-                    self.path_selector.cd(Path::new("."))?;
+                    self.path_selector.refresh();
                 }                
 
                 self.command.clear();
@@ -643,15 +643,18 @@ impl Editor {
             SelectorHiddenToggle if matches!(self.mode, Mode::Path)
                 => {
                     self.path_selector.toggle_hidden_file();
-                    self.path_selector.cd(Path::new("."))?;
+                    self.path_selector.refresh();
                 },
             SelectorCaseSensitiveToggle if matches!(self.mode, Mode::Path)
                 => {
                     self.path_selector.toggle_case_sensitive();
-                    self.path_selector.cd(Path::new("."))?;
+                    self.path_selector.refresh();
                 },
-            SelectorCaseSensitiveToggle if matches!(self.mode, Mode::Path)
-                => self.path_selector.cd(Path::new("."))?,
+
+            SelectorRefresh if matches!(self.mode, Mode::Path)
+                => self.path_selector.refresh(),
+            SelectorRefresh if matches!(self.mode, Mode::Complete)
+                => return Ok(Action::Completion),
 
             SelectorUp if matches!(self.mode, Mode::Complete)
                 => {
