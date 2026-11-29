@@ -1,20 +1,22 @@
 use std::io::Read;
-use std::cell::RefCell;
 use std::process::{ Command, Stdio };
 use crate::config::Config;
 use crate::shell::Environment;
 use crate::shell::execute::Status;
+use std::cell::RefCell;
 
 
 pub struct Prompt {
-    buf: String,
+    left: String,
+    right: String,
     status: Status,
 }
 
 impl Default for Prompt {
     fn default() -> Self {
         Prompt {
-            buf: "> ".into(),
+            left: "> ".into(),
+            right: String::new(),
             status: Status::BuiltIn(true),
         }
     }
@@ -26,9 +28,13 @@ impl Prompt {
     }
 
     pub fn as_str(&self) -> &str {
-        self.buf.as_str()
+        self.left.as_str()
     }
-    
+
+    pub fn right(&self) -> &str {
+        self.right.as_str()
+    }
+
     pub fn update(
         &mut self,
         config: &RefCell<Config>,
@@ -41,36 +47,59 @@ impl Prompt {
                 return
             };
 
-        let env = env.borrow();        
-        let mut cmd = Command::new(&prompt.exe);
-        cmd
-            .current_dir(env.pwd())
-            .envs(env.map.iter().map(|(k, v)| (k.as_os_str(), v.as_os_str())))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+        let env = env.borrow();
+        let status = self.status.code();
 
-        for arg in &prompt.args {
-            match arg.as_str() {
-                "@status" => {
-                    let status = self.status.code().to_string();
-                    cmd.arg(status);
-                },
-                "@width" => {
-                    let width = size.0.to_string();
-                    cmd.arg(width);
-                },
-                _ => {
-                    cmd.arg(arg);
-                }
-            }
+        // @width is the width of the terminal, not the space left on the row:
+        // a prompt is generated once per command, while the row changes with
+        // every keystroke
+        let left = run(&prompt.exe, &prompt.args, status, size.0, &env);
+        let right = prompt.right.as_ref()
+            .and_then(|right| run(&right.exe, &right.args, status, size.0, &env));
+
+        if let Some(left) = left {
+            self.left = left;
         }
 
-        if let Ok(mut child) = cmd.spawn() {
-            let stdout = child.stdout.as_mut().unwrap();
-            self.buf.clear();
-            let _ = stdout.read_to_string(&mut self.buf);
-            let _ = child.wait();
+        if let Some(right) = right {
+            self.right = right;
         }
     }
+}
+
+fn run(
+    exe: &str,
+    args: &[String],
+    status: i32,
+    width: u16,
+    env: &Environment
+)
+    -> Option<String>
+{
+    let mut cmd = Command::new(exe);
+    cmd
+        .current_dir(env.pwd())
+        .envs(env.map.iter().map(|(k, v)| (k.as_os_str(), v.as_os_str())))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+
+    for arg in args {
+        match arg.as_str() {
+            "@status" => cmd.arg(status.to_string()),
+            "@width" => cmd.arg(width.to_string()),
+            _ => cmd.arg(arg),
+        };
+    }
+
+    let mut child = cmd.spawn().ok()?;
+    let mut buf = String::new();
+    child.stdout.as_mut()?.read_to_string(&mut buf).ok()?;
+    child.wait().ok()?;
+
+    while buf.ends_with('\n') {
+        buf.pop();
+    }
+
+    Some(buf)
 }

@@ -60,6 +60,49 @@ impl Parser {
     }
 }
 
+#[test]
+fn test_is_unclosed() {
+    let mut parser = Parser::default();
+
+    for input in [
+        "echo \"",
+        "echo \"abc",
+        "echo '",
+        "echo $(",
+        "echo $(date",
+        "echo $(echo $(",
+        "echo \"a\n",
+        "ls; echo '",
+        "echo \"$(date",
+    ] {
+        let ast = parser.parse_incomplete(input).unwrap();
+        assert!(ast.is_unclosed(&parser), "{input:?}");
+    }
+
+    // what is only incomplete grammatically is a syntax error on enter, and a
+    // newline there is what alt+enter is for
+    for input in [
+        "",
+        "ls",
+        "ls | wc",
+        "ls |",
+        "ls &&",
+        "ls ||",
+        "cat >",
+        "echo \"abc\"",
+        "echo $(date)",
+        "ls;",
+        "ls && wc -l",
+        "cat < file",
+        "echo hi # note",
+        "echo a\\\\",
+        "echo \"a\nb\"",
+    ] {
+        let Ok(ast) = parser.parse_incomplete(input) else { continue };
+        assert!(!ast.is_unclosed(&parser), "{input:?}");
+    }
+}
+
 struct State<'p> {
     source: &'p str,
     tokens: &'p Arena<TokenItem>,
@@ -223,12 +266,19 @@ impl State<'_> {
 
         // first token
         let mut substate = {
-            let token = self.iter.peek()
-                .ok_or_else(|| ParseFailed {
+            let Some(token) = self.iter.peek() else {
+                // a subshell whose command has not been typed yet is an empty
+                // one, not a syntax error, while it is being typed
+                if self.incomplete && self.is_subshell {
+                    return Ok(node_id);
+                }
+
+                return Err(ParseFailed {
                     kind: ErrorKind::EmptyCommand,
                     span: self.iter.prev()
                         .map(|id| self.tokens[id].1.clone())
-                })?;
+                });
+            };
             let item = &self.tokens[token];
             let (token, _span) = item;
 

@@ -147,6 +147,17 @@ impl Default for Theme {
 pub struct Prompt {
     pub exe: String,
     pub args: Vec<String>,
+    /// drawn at the right edge of the input row, hidden when the input reaches it
+    #[serde(default)]
+    pub right: Option<RightPrompt>,
+}
+
+/// a prompt of its own, which has no right hand side
+#[derive(Deserialize)]
+pub struct RightPrompt {
+    pub exe: String,
+    #[serde(default)]
+    pub args: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -180,7 +191,7 @@ impl Config {
             theme: Default::default(),
             prompt: None,
             complete: None,
-            alias: Default::default()
+            alias: Default::default(),
         }
     }
 }

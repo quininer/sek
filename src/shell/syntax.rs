@@ -85,6 +85,15 @@ impl Iterator for Link<'_> {
 }
 
 impl Command {
+    pub fn is_unclosed(self, parser: &Parser) -> bool {
+        parser.iter().any(|id| match &parser.nodes[id] {
+            raw::Node::SingleStr(str) => str.end_token.is_none(),
+            raw::Node::DoubleStr(str) => str.end_token.is_none(),
+            raw::Node::SubShell(subshell) => subshell.end_token.is_none(),
+            _ => false
+        })
+    }
+
     pub fn exe(self, parser: &Parser) -> Argument {
         let cmd = matches2!(&parser.nodes[self.0], raw::Node::Command).unwrap();
         matches2!(&parser.nodes[cmd.exe], raw::Node::Argument).unwrap();

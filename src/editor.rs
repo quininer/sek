@@ -1,4 +1,5 @@
 pub mod line;
+pub mod flow;
 pub mod selection;
 pub mod ui;
 pub mod path_selector;
@@ -54,6 +55,8 @@ pub enum Action {
 pub enum StepAction {
     Nop,
     Input(char),
+    Newline,
+    PasteText(String),
     InputCommand(char),
     Break,
     Cancel,
@@ -71,6 +74,8 @@ pub enum StepAction {
     MoveRight,
     MoveHead,
     MoveEnd,
+    LineUp,
+    LineDown,
     HistoryUp,
     HistoryDown,
     SwapCursor,
@@ -118,7 +123,10 @@ impl Editor {
         })
     }
 
-    pub fn step(&mut self, event: Event)
+    /// `unclosed` is asked of the text enter would execute, and says whether it
+    /// has a quote or a subshell still open, in which case enter edits the
+    /// buffer instead
+    pub fn step(&mut self, event: Event, unclosed: impl FnOnce() -> bool)
         -> StepAction
     {
         match (self.mode, event) {
@@ -135,6 +143,8 @@ impl Editor {
                     || (modifiers == KM::NONE && code == KeyCode::Esc)
                     || (modifiers == KM::ALT && code == KeyCode::Char(' '))
             => StepAction::Cancel,
+            (Mode::Insert | Mode::Path | Mode::Complete, Event::Paste(text))
+                => StepAction::PasteText(text),
             (Mode::Insert, Event::Key(KeyEvent { modifiers, code, .. }))
                 if modifiers.contains(KM::ALT)
                     && code == KeyCode::Char('l')
@@ -142,6 +152,12 @@ impl Editor {
                     && self.insert.is_point_end()
                     && self.suggestion.has_suggest()
             => StepAction::ApplySuggestion,
+
+            (Mode::Insert, Event::Key(KeyEvent { modifiers, code, .. }))
+                // alt+enter arrives as esc+cr in most terminals, so the
+                // automatic continuation is the primary way of getting a newline
+                if modifiers.contains(KM::ALT) && matches!(code, KeyCode::Enter | KeyCode::Char('\r'))
+            => StepAction::Newline,
 
             (Mode::Insert, Event::Key(KeyEvent { modifiers, code, .. }))
                 if modifiers.contains(KM::SHIFT & KM::NONE)
@@ -160,10 +176,22 @@ impl Editor {
                 KeyCode::Right => StepAction::MoveRight,
                 KeyCode::Home => StepAction::MoveHead,
                 KeyCode::End => StepAction::MoveEnd,
-                KeyCode::Up => StepAction::HistoryUp,
-                KeyCode::Down => StepAction::HistoryDown,
+                KeyCode::Up => if self.insert.on_first_line() {
+                    StepAction::HistoryUp
+                } else {
+                    StepAction::LineUp
+                },
+                KeyCode::Down => if self.insert.on_last_line() {
+                    StepAction::HistoryDown
+                } else {
+                    StepAction::LineDown
+                },
                 KeyCode::Tab => StepAction::Completion,
-                KeyCode::Enter => StepAction::Execute,
+                KeyCode::Enter => if unclosed() {
+                    StepAction::Newline
+                } else {
+                    StepAction::Execute
+                },
                 _ => StepAction::Nop,
             },
             (Mode::Normal | Mode::Visual, Event::Key(KeyEvent { modifiers, code, .. }))
@@ -307,6 +335,13 @@ impl Editor {
                 => self.insert.push(c),
             Input(c) | InputCommand(c)
                 => self.command.push(c),
+            Newline
+                => self.insert.push('\n'),
+            PasteText(text)
+                => {
+                    self.insert.push_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
+                    self.suggestion.clear();
+                },
             Break
                 => return Ok(Action::Quit),
             Cancel if self.command.is_empty()
@@ -439,10 +474,23 @@ impl Editor {
                 self.suggestion.clear();
             },
 
-            HistoryUp if self.insert.is_editing()
-                => return Ok(Action::QueryHistory),
-            HistoryUp => self.insert.up(),
-            HistoryDown => self.insert.down(),
+            LineUp => {
+                self.insert.move_up();
+            },
+            LineDown => {
+                self.insert.move_down();
+            },
+
+            HistoryUp => {
+                if self.insert.is_editing() {
+                    return Ok(Action::QueryHistory);
+                }
+
+                self.insert.up();
+            },
+            HistoryDown => {
+                self.insert.down();
+            },
 
             SwapCursor => {
                 *self.insert.cursor_mut() = self.insert.cursor().flip();

@@ -1,18 +1,18 @@
-use bstr::ByteSlice;
-use crossterm::{ queue, style, cursor, terminal };
+use crossterm::{ queue, style, cursor };
 use unicode_width::{ UnicodeWidthChar, UnicodeWidthStr };
-use anstream::adapter::strip_str;
 use crate::{ editor, ui };
 use crate::ui::layout::{ self, Layout, Axis, Justify };
 use crate::util::RefWriter;
 use crate::util::arena::Id;
 use crate::shell::Shell;
-use crate::ui::render::{ ElementImpl, Fill, LimitAndFill, visible, visible_width };
+use crate::editor::flow::{ Flow, flow };
+use crate::ui::render::{ ElementImpl, Fill, LimitAndFill, TermFlowWriter, visible, visible_width, prompt_fit };
 
 pub struct Editor {
     pub layout: layout::Tree,
     pub table: ui::Table,
 
+    pub insert_line: Id<layout::Node>,
     pub complete_selector: Id<layout::Node>,
     pub path_selector: Id<layout::Node>,
     pub tail: Id<layout::Node>,
@@ -25,6 +25,7 @@ impl Default for Editor {
         const TAG_PATH_SELECTOR: u32 = 1;
         const TAG_COMPLETE_SELECTOR: u32 = 2;
         const TAG_TAIL: u32 = 3;
+        const TAG_INSERT_LINE: u32 = 4;
         
         let mut layout = layout::Tree::default();
         let root = layout.root();
@@ -32,9 +33,16 @@ impl Default for Editor {
         let insert = ui::Box::new((
             ui::Elem::new(PROMPT),
             ui::Elem::new(INSERT_LINE)
+                .tag(TAG_INSERT_LINE)
                 .style(|style| style
                     .justify(Justify::Stretch)
                     .overflow(true)
+                ),
+            // anchored at the right edge, hidden once the input reaches it
+            ui::Elem::new(RPROMPT)
+                .style(|style| style
+                    .justify(Justify::End)
+                    .overlay(true)
                 )
         ));
 
@@ -92,7 +100,13 @@ impl Default for Editor {
             ui::Box::new(ui::Elem::new(ERROR))
         ))
             .tag(TAG_TAIL)
-            .style(|style| style.axis(Axis::Vertical));
+            // what a selector may expand to is between the input and this, so
+            // it takes its rows at the end of the screen and the selector gets
+            // the rest; with no selector the rows stay right under the input
+            .style(|style| style
+                .axis(Axis::Vertical)
+                .justify(Justify::End)
+            );
 
         let mut table = ui::Table::default();
         let mut map = Vec::new();
@@ -102,6 +116,7 @@ impl Default for Editor {
 
         let mut editor = Editor {
             layout, table,
+            insert_line: Id::default(),
             complete_selector: Id::default(),
             path_selector: Id::default(),
             tail: Id::default(),
@@ -109,6 +124,7 @@ impl Default for Editor {
 
         for (tag, id) in map {
             match tag {
+                TAG_INSERT_LINE => editor.insert_line = id,
                 TAG_COMPLETE_SELECTOR => editor.complete_selector = id,
                 TAG_PATH_SELECTOR => editor.path_selector = id,
                 TAG_TAIL => editor.tail = id,
@@ -121,21 +137,41 @@ impl Default for Editor {
 }
 
 const PROMPT: ElementImpl = ElementImpl {
-    info: |shell| Some(layout::SpaceInfo {
-        length: strip_str(shell.prompt.as_str()).map(|s| s.width()).sum(),
-        cursor: None
-    }),
+    measure: |shell, _avail| {
+        let (cells, _) = prompt_fit(shell.prompt.as_str(), usize::MAX);
+        (cells != 0).then_some(layout::Measure::line(cells, None))
+    },
     render: |shell, layout, current, mut term| {
         debug_assert_eq!(layout.padding, 0);
 
-        // FIXME limit width ?
-        queue!(term, style::Print(shell.prompt.as_str()))?;
+        let (_, text) = prompt_fit(shell.prompt.as_str(), layout.size.0.into());
+        queue!(term, style::Print(text))?;
 
-        debug_assert!(
-            usize::from(current.x) + strip_str(shell.prompt.as_str()).map(|s| s.width()).sum::<usize>()
-            <=
-            usize::from(layout.range.end.x)
-        );
+        current.x += layout.size.0;
+        Ok(())
+    }
+};
+
+const RPROMPT: ElementImpl = ElementImpl {
+    measure: |shell, avail| {
+        let right = shell.prompt.right();
+        let (cells, _) = prompt_fit(right, usize::MAX);
+        (cells != 0).then_some(())?;
+
+        // only the first line of the input shares the row with the prompt
+        let buf = shell.editor.insert.as_str();
+        let (start, end) = shell.editor.insert.lines().next()?;
+        let used = visible_width(&buf[start..end]) + 1 + cells;
+
+        (used <= usize::from(avail.0)).then_some(layout::Measure::line(cells, None))
+    },
+    render: |shell, layout, current, mut term| {
+        if layout.size.0 == 0 {
+            return Ok(());
+        }
+
+        let (_, text) = prompt_fit(shell.prompt.right(), layout.size.0.into());
+        queue!(term, style::Print(text))?;
 
         current.x += layout.size.0;
         Ok(())
@@ -143,25 +179,28 @@ const PROMPT: ElementImpl = ElementImpl {
 };
 
 const INSERT_LINE: ElementImpl = ElementImpl {
-    info: |shell| {
+    measure: |shell, avail| {
         let (s0, s1) = shell.editor.insert.split(shell.editor.insert.point());
-        let s0_len = s0.width();
-        let s1_len = s1.width();
-        let s2_len = shell.editor.suggestion.as_str(&shell.editor.insert).width();
+        let suggest = shell.editor.suggestion.as_str(&shell.editor.insert);
 
-        let cursor_len = shell.editor.command.is_empty()
-            .then_some(s0_len);
+        let mut flow = Flow::start(0);
+        flow.text(s0, avail.0);
+        let (row, col) = flow.point();
+        flow.text(s1, avail.0);
+        flow.text(suggest, avail.0);
 
-        Some(layout::SpaceInfo {
-            length: s0_len + s1_len + s2_len,
-            cursor: cursor_len
-        })
+        let cursor = shell.editor.command.is_empty()
+            .then_some(layout::Point { x: col, y: row });
+
+        Some(layout::Measure::flowed(flow.rows, cursor))
     },
     render: |shell, layout, current, mut term| {
         use crate::shell::syntax::highlight::colour;
+
+        let mut term = TermFlowWriter::new(&mut term, 0, layout.size.0);
         
         if let Some(cmd) = shell.ast {
-            colour(shell, cmd, shell.editor.insert.as_str(), term.reborrow())?;
+            colour(shell, cmd, shell.editor.insert.as_str(), RefWriter(&mut term))?;
         } else {
             queue!(term,
                 style::Print(shell.editor.insert.as_str()),
@@ -179,17 +218,21 @@ const INSERT_LINE: ElementImpl = ElementImpl {
             )?;
         }
 
-        *current = layout.range.end;
+        term.break_pending()?;
+
+        let (row, col) = term.flow.point();
+        // a leaf may draw past the rows it reserved, pushing the frame down
+        debug_assert!(row + 1 >= layout.size.1);
+
+        *current = layout::flowed(layout.range.start, layout::Point { x: col, y: row },
+            layout.size.0);
         Ok(())
     }
 };
 
 const MODE: ElementImpl = ElementImpl {
-    info: |shell| shell.editor.mode.str()
-        .map(|s| layout::SpaceInfo {
-            length: s.width() + 1,
-            cursor: None
-        }),
+    measure: |shell, _avail| shell.editor.mode.str()
+        .map(|s| layout::Measure::line(s.width() + 1, None)),
     render: |shell, layout, current, mut term| {
         if let Some(s) = shell.editor.mode.str() {
             queue!(term,
@@ -208,7 +251,7 @@ const MODE: ElementImpl = ElementImpl {
 };
 
 const COMMAND_LINE: ElementImpl = ElementImpl {
-    info: |shell| {
+    measure: |shell, _avail| {
         match shell.editor.mode {
             editor::Mode::Normal
             | editor::Mode::Visual
@@ -218,15 +261,13 @@ const COMMAND_LINE: ElementImpl = ElementImpl {
         }
 
         let (s0, s1) = shell.editor.command.split(shell.editor.command.point());
-        let s0_len = s0.width();
-        let s1_len = s1.width();
 
-        Some(layout::SpaceInfo {
-            length: s0_len + s1_len,
-            cursor: shell.editor.ready.is_none()
-                .then_some(s0_len)
+        Some(layout::Measure::line(
+            s0.width() + s1.width(),
+            shell.editor.ready.is_none()
+                .then(|| s0.width())
                 .filter(|_| !shell.editor.command.is_empty())
-        })
+        ))
     },
     render: |shell, layout, current, mut term| {
         let hint = match shell.editor.mode {
@@ -238,13 +279,15 @@ const COMMAND_LINE: ElementImpl = ElementImpl {
         };
         
         if hint {
+            let command = shell.editor.command.as_str();
             queue!(term,
-                terminal::DisableLineWrap,
                 style::SetColors(style::Colors::new(style::Color::Black, style::Color::White)),
-                style::Print(shell.editor.command.as_str()),
-                style::Print(Fill(' ', layout.padding.into())),
+                style::Print(LimitAndFill(
+                    command.chars().filter_map(visible),
+                    Some(' '),
+                    layout.size.0.into()
+                )),
                 style::ResetColor,
-                terminal::EnableLineWrap
             )?
         }
 
@@ -254,11 +297,8 @@ const COMMAND_LINE: ElementImpl = ElementImpl {
 };
 
 const TIPS: ElementImpl = ElementImpl {
-    info: |shell| shell.editor.ready
-        .map(|c| layout::SpaceInfo {
-            length: c.width().unwrap_or_default() + 2,
-            cursor: None
-        }),
+    measure: |shell, _avail| shell.editor.ready
+        .map(|c| layout::Measure::line(c.width().unwrap_or_default() + 2, None)),
     render: |shell, layout, current, mut term| {
         if let Some(ready) = shell.editor.ready {
             queue!(term,
@@ -276,34 +316,40 @@ const TIPS: ElementImpl = ElementImpl {
 };
 
 const PATH_LINE: ElementImpl = ElementImpl {
-    info: |shell| {
+    measure: |shell, avail| {
         matches!(shell.editor.mode, editor::Mode::Path)
-            .then_some(())?;
-
-        let length = shell.editor.path_selector.path()
-            .as_os_str()
-            .as_encoded_bytes()
-            .chars()
-            .filter_map(|c| c.width())
-            .sum();
-        Some(layout::SpaceInfo {
-            length, cursor: None
-        })
+            .then(|| {
+                let flow = flow(
+                    shell.editor.path_selector.path().to_string_lossy().as_ref(),
+                    0,
+                    avail.0
+                );
+                layout::Measure::flowed(flow.rows, None)
+            })
     },
     render: |shell, layout, current, mut term| {
         let path = shell.editor.path_selector.path();
+
+        let mut term = TermFlowWriter::new(&mut term, 0, layout.size.0);
         queue!(term, style::Print(LimitAndFill(
             path.to_string_lossy().chars().filter_map(visible),
             None,
             usize::MAX
         )))?;
-        *current = layout.range.end;
+        term.break_pending()?;
+
+        let (row, col) = term.flow.point();
+        // a leaf may draw past the rows it reserved, pushing the frame down
+        debug_assert!(row + 1 >= layout.size.1);
+
+        *current = layout::flowed(layout.range.start, layout::Point { x: col, y: row },
+            layout.size.0);
         Ok(())
     }
 };
 
 const PATH_SELECTOR: (ElementImpl, ElementImpl, ElementImpl) = {
-    fn info(shell: &Shell, n: u8) -> Option<layout::SpaceInfo> {
+    fn measure(shell: &Shell, n: u8) -> Option<layout::Measure> {
         matches!(shell.editor.mode, editor::Mode::Path)
             .then_some(())?;
         let line = match n {
@@ -313,8 +359,8 @@ const PATH_SELECTOR: (ElementImpl, ElementImpl, ElementImpl) = {
             _ => unreachable!()
         };
 
-        let length = line.len().max(line.error().is_some() as usize);
-        Some(layout::SpaceInfo { length, cursor: None })        
+        let rows = line.len().max(line.error().is_some() as usize);
+        Some(layout::Measure::rows(rows))
     }
 
     fn render(
@@ -414,7 +460,7 @@ const PATH_SELECTOR: (ElementImpl, ElementImpl, ElementImpl) = {
 
     const fn imp<const N: u8>() -> ElementImpl {
         ElementImpl {
-            info: |shell| info(shell, N),
+            measure: |shell, _avail| measure(shell, N),
             render: |shell, layout, current, term|
                 render(shell, layout, current, term, N)
         }
@@ -424,14 +470,13 @@ const PATH_SELECTOR: (ElementImpl, ElementImpl, ElementImpl) = {
 };
 
 const COMPLETE_SELECTOR: ElementImpl = ElementImpl {
-    info: |shell| {
+    measure: |shell, avail| {
         matches!(shell.editor.mode, editor::Mode::Complete)
             .then_some(())?;
 
-        Some(layout::SpaceInfo {
-            length: shell.editor.complete_selector.window.len(),
-            cursor: None
-        })
+        Some(layout::Measure::rows(
+            std::cmp::min(shell.editor.complete_selector.window.len(), avail.1 as usize)
+        ))
     },
     render: |shell, layout, current, mut term| {
         let selector = &shell.editor.complete_selector;
@@ -530,10 +575,10 @@ const COMPLETE_SELECTOR: ElementImpl = ElementImpl {
 };
 
 const ERROR: ElementImpl = ElementImpl {
-    info: |shell| {
+    measure: |shell, _avail| {
         let err = shell.error.as_ref()?;
         let err = err.lines().next().unwrap_or_default();
-        Some(layout::SpaceInfo { length: err.width(), cursor: None })
+        Some(layout::Measure::line(err.width(), None))
     },
     render: |shell, layout, current, mut term| {
         let err = shell.error.as_deref().unwrap_or_default();

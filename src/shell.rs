@@ -8,8 +8,8 @@ use std::io;
 use std::pin::Pin;
 use std::cell::RefCell;
 use std::path::PathBuf;
-use crossterm::terminal;
-use crossterm::event::{ Event, EventStream };
+use crossterm::{ queue, terminal };
+use crossterm::event::{ self, Event, EventStream };
 use crate::ipc;
 use crate::cache::{ self, Cache };
 use crate::config::{ self, Config };
@@ -80,6 +80,11 @@ impl Shell {
         });
 
         let stdout = Stdout::from(io::stdout());
+
+        // a paste is one event, its newlines stay text
+        let _paste = ScopeGuard(queue!(stdout.lock(), event::EnableBracketedPaste), |_| {
+            let _ = queue!(io::stdout(), event::DisableBracketedPaste);
+        });
 
         match ipc::Client::connect(&self.env).await {
             Ok(Some(client)) => self.ipc = Some(RefCell::new(client)),
@@ -247,7 +252,8 @@ async fn process_input<T: TermTarget>(
 
     let mode = shell.editor.mode;
     let mut action = {
-        let action = shell.editor.step(event);
+        let action = shell.editor.step(event, || matches!(mode, Mode::Insert)
+            && shell.ast.is_some_and(|ast| ast.is_unclosed(&shell.parser)));
         shell.editor.apply(&shell.env, action)
     };
     let is_execute = matches!(action, Ok(Action::Execute));

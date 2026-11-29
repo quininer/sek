@@ -113,6 +113,11 @@ impl Elem {
         Elem(None, layout::Style::default(), imp)
     }
 
+    pub fn tag(mut self, tag: Tag) -> Self {
+        self.0 = Some(tag);
+        self
+    }
+
     pub fn style<F>(mut self, f: F) -> Self
     where
         F: FnOnce(layout::Style) -> layout::Style

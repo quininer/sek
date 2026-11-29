@@ -5,7 +5,6 @@ use crossterm::style::{ Color, Attributes };
 use crate::editor::Mode;
 use crate::shell::Shell;
 use crate::config::{ Theme, Style };
-use crate::ui::render::Fill;
 use crate::util::{ RefWriter, ScopeGuard };
 use crate::shell::execute::builtin::builtin_command;
 use super::{
@@ -108,6 +107,7 @@ impl State {
 
     fn fill(&mut self,
         theme: &Theme,
+        buf: &str,
         new_start: usize,
         selected: Span,
         mut term: RefWriter<'_>
@@ -117,19 +117,21 @@ impl State {
 
             self.set_style(Style::default(), term.reborrow())?;
 
+            // what a token leaves out is printed as it is, so that the rows the
+            // terminal is going to break stay in the count
             if !boundary.head.is_empty() {
                 self.set_background_color(None, term.reborrow())?;
-                queue!(term, style::Print(Fill(' ', boundary.head.len())))?;
+                queue!(term, style::Print(&buf[boundary.head]))?;
             }
 
             if !boundary.selected.is_empty() {
                 self.set_background_color(theme.selected.color(), term.reborrow())?;
-                queue!(term, style::Print(Fill(' ', boundary.selected.len())))?;
+                queue!(term, style::Print(&buf[boundary.selected]))?;
             }
 
             if !boundary.tail.is_empty() {
                 self.set_background_color(None, term.reborrow())?;
-                queue!(term, style::Print(Fill(' ', boundary.tail.len())))?;
+                queue!(term, style::Print(&buf[boundary.tail]))?;
             }
 
             self.current = new_start;
@@ -137,6 +139,7 @@ impl State {
 
         Ok(())        
     }
+
     
     fn push_to(&mut self, style: Style, input: Input<'_>, span: Span, mut term: RefWriter<'_>)
         -> anyhow::Result<()>
@@ -145,7 +148,7 @@ impl State {
             .then(|| input.shell.editor.insert.text_range())
             .unwrap_or_else(|| input.shell.editor.insert.cursor());
         let selected = input.shell.editor.insert.span(insert_cursor);
-        self.fill(input.theme, span.start, selected.clone(), term.reborrow())?;
+        self.fill(input.theme, input.buf, span.start, selected.clone(), term.reborrow())?;
 
         let boundary = selected_boundary(span.clone(), selected);
 

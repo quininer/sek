@@ -12,6 +12,8 @@ pub struct EditableLine {
     // empty when buf is ascii
     indices: Vec<usize>,
     current: usize,
+    // column kept while walking over lines of different length
+    sticky: Option<u16>,
 }
 
 #[derive(Clone)]
@@ -54,6 +56,7 @@ impl Default for EditableLine {
             history: Vec::new(),
             indices: Vec::new(),
             current: 0,
+            sticky: None,
         }
     }
 }
@@ -100,9 +103,77 @@ impl EditableLine {
         self.current == 0
     }
 
+    /// a suggestion is applied at the end of the buffer, not of its own line
     pub fn is_point_end(&self) -> bool {
         let end = self.line().cursor.head;
         end == self.char_len()
+    }
+
+    /// the byte offsets of the logical lines, excluding their `\n`, at least one
+    pub fn lines(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let buf = self.as_str();
+        let mut start = 0;
+        let mut last = false;
+
+        std::iter::from_fn(move || {
+            if last {
+                return None;
+            }
+
+            match buf[start..].find('\n') {
+                Some(n) => {
+                    let range = (start, start + n);
+                    start += n + 1;
+                    Some(range)
+                },
+                None => {
+                    last = true;
+                    Some((start, buf.len()))
+                }
+            }
+        })
+    }
+
+    pub fn line_at(&self, cur: usize) -> (usize, usize) {
+        let idx = self.index(cur);
+        self.lines().find(|&(_, end)| idx <= end).unwrap_or((0, self.as_str().len()))
+    }
+
+    pub fn on_first_line(&self) -> bool {
+        self.neighbour(true).is_none()
+    }
+
+    pub fn on_last_line(&self) -> bool {
+        self.neighbour(false).is_none()
+    }
+
+    pub fn move_up(&mut self) {
+        self.move_line(true)
+    }
+
+    pub fn move_down(&mut self) {
+        self.move_line(false)
+    }
+
+    fn move_line(&mut self, up: bool) {
+        let Some((byte, col)) = self.neighbour(up)
+            else { return };
+
+        let cur = self.as_str()[..byte].chars().count();
+        *self.cursor_mut() = Range::point(cur);
+        self.sticky = Some(col);
+    }
+
+    fn neighbour(&self, up: bool) -> Option<(usize, u16)> {
+        let lines: Vec<(usize, usize)> = self.lines().collect();
+        let idx = self.index(self.point());
+        let at = lines.iter().position(|&(_, end)| idx <= end)?;
+        let (start, end) = *lines.get(if up { at.checked_sub(1)? } else { at + 1 })?;
+
+        let (line_start, _) = self.line_at(self.point());
+        let col = self.sticky.unwrap_or_else(|| cells(&self.as_str()[line_start..idx]));
+
+        Some((start + column_byte(&self.as_str()[start..end], col), col))
     }
 
     /// The insert position of the cursor.
@@ -172,6 +243,8 @@ impl EditableLine {
     }
 
     fn make(&mut self) {
+        self.sticky = None;
+
         if self.current != 0 {
             let idx = self.history.len() - self.current;
             let line = &self.history[idx];
@@ -293,19 +366,23 @@ impl EditableLine {
     }
 
     pub fn move_head(&mut self) {
+        self.sticky = None;
         self.line_mut().cursor.head = 0;
     }
 
     pub fn move_end(&mut self) {
+        self.sticky = None;
         self.line_mut().cursor.head = self.char_len();
     }
 
     pub fn move_left(&mut self) {
+        self.sticky = None;
         let cur = &mut self.line_mut().cursor.head;
         *cur = cur.saturating_sub(1);
     }
 
     pub fn move_right(&mut self) {
+        self.sticky = None;
         let len = self.char_len();
         let cur = &mut self.line_mut().cursor.head;
         *cur = cmp::min(*cur + 1, len);
@@ -346,6 +423,7 @@ impl EditableLine {
     }
 
     pub fn clear(&mut self) {
+        self.sticky = None;
         self.history.clear();
         self.current = 0;
         self.indices.clear();
@@ -354,12 +432,14 @@ impl EditableLine {
     }
 
     pub fn up(&mut self) {
+        self.sticky = None;
         self.current = std::cmp::min(self.current + 1, self.history.len());
         let is_ascii = self.as_str().is_ascii();
         self.update(0, 0, || is_ascii);
     }
 
     pub fn down(&mut self) {
+        self.sticky = None;
         self.current = self.current.saturating_sub(1);
         let is_ascii = self.as_str().is_ascii();
         self.update(0, 0, || is_ascii);
@@ -380,6 +460,25 @@ impl EditableLine {
         let mid = self.index(mid);
         self.as_str().split_at(mid)
     }
+}
+
+fn cells(text: &str) -> u16 {
+    text.chars().map(super::flow::cell).sum()
+}
+
+fn column_byte(text: &str, col: u16) -> usize {
+    let mut cells = 0;
+
+    for (offset, c) in text.char_indices() {
+        let width = super::flow::cell(c);
+        if cells + width > col {
+            return offset;
+        }
+
+        cells += width;
+    }
+
+    text.len()
 }
 
 impl fmt::Display for EditableLine {
@@ -453,6 +552,44 @@ impl Suggestion {
 
         self.clear();
     }
+}
+
+#[test]
+fn test_buffer_lines() {
+    let mut line = EditableLine::default();
+    line.push_str("ab\ncdefg\nx\u{4e2d}y");
+
+    assert_eq!(line.lines().collect::<Vec<_>>(), vec![(0, 2), (3, 8), (9, 14)]);
+    assert_eq!(line.point(), 12);
+
+    assert!(!line.on_first_line());
+    line.move_up();
+    assert_eq!(line.point(), 7);
+    line.move_up();
+    assert_eq!(line.point(), 2);
+    assert!(line.on_first_line());
+    line.move_up();
+    assert_eq!(line.point(), 2);
+
+    assert!(!line.on_last_line());
+    line.move_down();
+    assert_eq!(line.point(), 7);
+    line.move_down();
+    assert_eq!(line.point(), 12);
+    assert!(line.on_last_line());
+    line.move_down();
+    assert_eq!(line.point(), 12);
+
+    line.clear();
+    line.push_str("abcd");
+    line.move_left();
+    line.push('\n');
+    assert_eq!(line.as_str(), "abc\nd");
+    assert_eq!(line.point(), 4);
+
+    line.backspace();
+    assert_eq!(line.as_str(), "abcd");
+    assert_eq!(line.point(), 3);
 }
 
 #[test]
