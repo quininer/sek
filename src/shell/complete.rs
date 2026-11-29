@@ -193,7 +193,7 @@ impl CompletionType {
                 shell.editor.path_selector.cd(dir)?;
                 shell.editor.insert.select_span(select);
                 shell.editor.mode = Mode::Path;
-                shell.editor.path_selector.search_down()?;
+                shell.editor.path_selector.search_down();
             },
             CompletionType::Item { command, select } =>
                 do_complete(shell, renderer, command, select).await?,

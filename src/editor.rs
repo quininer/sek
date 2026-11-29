@@ -466,7 +466,7 @@ impl Editor {
                 if let Some(cmd) = self.command.as_str().strip_prefix('/') {
                     self.path_selector.search = cmd.into();
                     self.path_selector.cd(Path::new("."))?;
-                    self.path_selector.search_down()?;                    
+                    self.path_selector.search_down();
                 }
 
                 if let Some(cmd) = self.command.as_str().strip_prefix(":glob") {
@@ -623,22 +623,22 @@ impl Editor {
             },
 
             SelectorUp if matches!(self.mode, Mode::Path)
-                => self.path_selector.up()?,
+                => self.path_selector.up(),
             SelectorDown if matches!(self.mode, Mode::Path)
-                => self.path_selector.down()?,
+                => self.path_selector.down(),
             SelectorLeft if matches!(self.mode, Mode::Path)
-                => self.path_selector.left()?,
+                => self.path_selector.left(),
             SelectorRight if matches!(self.mode, Mode::Path)
-                => self.path_selector.right()?,
+                => self.path_selector.right(),
             SelectorTop if matches!(self.mode, Mode::Path)
-                => self.path_selector.move_top()?,
+                => self.path_selector.move_top(),
             SelectorBottom if matches!(self.mode, Mode::Path)
-                => self.path_selector.move_bottom()?,
+                => self.path_selector.move_bottom(),
 
             SearchDown if matches!(self.mode, Mode::Path)
-                => self.path_selector.search_down()?,
+                => self.path_selector.search_down(),
             SearchUp if matches!(self.mode, Mode::Path)
-                => self.path_selector.search_up()?,
+                => self.path_selector.search_up(),
 
             SelectorHiddenToggle if matches!(self.mode, Mode::Path)
                 => {

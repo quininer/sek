@@ -36,7 +36,8 @@ pub struct List {
     window: Range<usize>,
     cur: usize,
     queue: Vec<Entry>,
-    readdir: Option<ReadDir>
+    readdir: Option<ReadDir>,
+    error: Option<(PathBuf, String)>
 }
 
 #[derive(Debug)]
@@ -108,45 +109,30 @@ impl PathSelector {
     }
 
     pub fn cd(&mut self, path: &Path) -> anyhow::Result<()> {
+        let lookup = (path == Path::new("."))
+            .then(|| self.current.get().map(|entry| entry.name().into_owned()))
+            .flatten();
+
         if path != Path::new(".") {
             self.path = self.path.join(path).canonicalize()?;
         }
 
-        let filename = if path == Path::new(".") {
-            self.current.get().map(|entry| entry.name().into_owned())
-        } else {
-            self.current.clear();
-            None
-        };
-
         self.current.cd(
             &self.collator,
             &self.path,
-            filename.as_deref(),
+            lookup.as_deref(),
             &self.filter,
             true,
             self.space
-        )?;
+        );
 
-        if let Some(parent) = self.path.parent() {
-            self.parent.cd(
-                &self.collator,
-                parent,
-                self.path.file_name(),
-                &self.filter,
-                false,
-                self.space
-            )?;
-        } else {
-            self.parent.clear();
-        }
-
-        self.update_children()?;
+        self.update_parent();
+        self.update_children();
 
         Ok(())
     }
 
-    pub fn up(&mut self) -> anyhow::Result<()> {
+    pub fn up(&mut self) {
         if let Some(cur) = self.current.cur.checked_sub(1) {
             self.current.cur = cur;
 
@@ -157,13 +143,11 @@ impl PathSelector {
                 self.current.window.end = self.current.window.end.saturating_sub(1);
             }
 
-            self.update_children()?;
+            self.update_children();
         }
-
-        Ok(())
     }
 
-    pub fn down(&mut self) -> anyhow::Result<()> {
+    pub fn down(&mut self) {
         let cur = cmp::min(self.current.cur + 1, self.current.queue.len().saturating_sub(1));
         if self.current.cur != cur {
             self.current.cur = cur;
@@ -173,22 +157,88 @@ impl PathSelector {
                 self.current.window.end += 1;
             }
 
-            self.update_children()?;
+            self.update_children();
         }
-
-        Ok(())
     }
 
-    pub fn left(&mut self) -> anyhow::Result<()> {
+    pub fn left(&mut self) {
         if !self.path.pop() {
-            return Ok(());
+            return;
         }
 
         mem::swap(&mut self.current, &mut self.children);
         mem::swap(&mut self.parent, &mut self.current);
 
-        self.current.fill(&self.collator, &self.filter)?;
+        self.current.fill(&self.path, &self.collator, &self.filter);
+        self.update_parent();
+    }
 
+    pub fn right(&mut self) {
+        let Some(dir) = self.current.queue.get(self.current.cur)
+            .filter(|dir| dir.ty == EntryType::Dir)
+            .map(|dir| dir.path())
+        else { return };
+
+        if self.children.readdir.is_none() {
+            self.children.cd(&self.collator, &dir, None, &self.filter, true, self.space);
+        }
+
+        self.path.push(&dir);
+
+        mem::swap(&mut self.parent, &mut self.current);
+        mem::swap(&mut self.current, &mut self.children);
+
+        self.current.fill(&self.path, &self.collator, &self.filter);
+        self.update_children();
+    }
+
+    pub fn search_up(&mut self) {
+        if !self.search.is_empty()
+            && self.current.search_up(&self.search, self.filter.case_sensitive)
+        {
+            self.update_children();
+        }
+    }
+
+    pub fn search_down(&mut self) {
+        if !self.search.is_empty()
+            && self.current.search_down(&self.search, self.filter.case_sensitive)
+        {
+            self.update_children();
+        }
+    }
+
+    pub fn move_top(&mut self) {
+        if self.current.move_top() {
+            self.update_children();
+        }
+    }
+
+    pub fn move_bottom(&mut self) {
+        if self.current.move_bottom() {
+            self.update_children();
+        }
+    }
+
+    pub fn update_children(&mut self) {
+        if let Some(dir) = self.current.queue.get(self.current.cur)
+            .filter(|dir| dir.ty == EntryType::Dir)
+            .map(|dir| dir.path())
+        {
+            self.children.cd(
+                &self.collator,
+                &dir,
+                None,
+                &self.filter,
+                false,
+                self.space
+            );
+        } else {
+            self.children.clear();
+        }
+    }
+
+    fn update_parent(&mut self) {
         if let Some(parent) = self.path.parent() {
             self.parent.cd(
                 &self.collator,
@@ -197,85 +247,16 @@ impl PathSelector {
                 &self.filter,
                 false,
                 self.space
-            )?;
+            );
         } else {
             self.parent.clear();
         }
-
-        Ok(())
     }
 
-    pub fn right(&mut self) -> anyhow::Result<()> {
-        if let Some(children) = self.current.queue.get(self.current.cur)
-            .filter(|children| children.ty == EntryType::Dir)
-        {
-            let path = children.entry.path();
-            self.path.push(&path);
-
-            mem::swap(&mut self.parent, &mut self.current);
-            mem::swap(&mut self.current, &mut self.children);
-
-            self.current.fill(&self.collator, &self.filter)?;
-
-            self.update_children()?;
-        }
-
-        Ok(())
-    }
-
-    pub fn search_up(&mut self) -> anyhow::Result<()> {
-        if !self.search.is_empty()
-            && self.current.search_up(&self.search, self.filter.case_sensitive)
-        {
-            self.update_children()?;
-        }
-
-        Ok(())
-    }
-
-    pub fn search_down(&mut self) -> anyhow::Result<()> {
-        if !self.search.is_empty()
-            && self.current.search_down(&self.search, self.filter.case_sensitive)
-        {
-            self.update_children()?;
-        }
-
-        Ok(())
-    }
-
-    pub fn move_top(&mut self) -> anyhow::Result<()> {
-        if self.current.move_top() {
-            self.update_children()?;
-        }
-
-        Ok(())
-    }
-
-    pub fn move_bottom(&mut self) -> anyhow::Result<()> {
-        if self.current.move_bottom() {
-            self.update_children()?;            
-        }
-
-        Ok(())
-    }    
-
-    pub fn update_children(&mut self) -> anyhow::Result<()> {
-        if let Some(children) = self.current.queue.get(self.current.cur)
-            .filter(|children| children.ty == EntryType::Dir)
-        {
-            self.children.cd(
-                &self.collator,
-                &children.entry.path(),
-                None,
-                &self.filter,
-                false,
-                self.space
-            )?;
-        } else {
-            self.children.clear();
-        }
-
-        Ok(())
+    pub fn failed(&self) -> Option<&Path> {
+        self.children.error()
+            .or_else(|| self.current.error())
+            .map(|(path, _)| path)
     }
 }
 
@@ -333,22 +314,33 @@ impl List {
         filter: &Filter,
         is_current: bool,
         space: usize,
-    ) -> anyhow::Result<()> {
-        self.queue.clear();
-        let mut readdir = path.read_dir()?;
+    ) {
+        self.clear();
+
+        let mut readdir = match path.read_dir() {
+            Ok(readdir) => readdir,
+            Err(err) => {
+                self.error = Some((path.into(), err.to_string()));
+                self.update_window(space);
+                return;
+            }
+        };
 
         for entry in readdir.by_ref()
-            .filter_map(Result::ok)
-            .filter(|entry| filter.matches(entry))
             .take(if is_current { usize::MAX } else { MAX_ENTRY_CAP })
         {
-            self.queue.push(Entry::new(entry));
+            match entry {
+                Ok(entry) => if filter.matches(&entry) {
+                    self.queue.push(Entry::new(entry));
+                },
+                Err(err) => if self.error.is_none() {
+                    self.error = Some((path.into(), err.to_string()));
+                },
+            }
         }
 
-        self.queue.sort_by(|x, y| match Ord::cmp(&x.ty, &y.ty) {
-            Ordering::Equal => file_name_cmp(collator, &x.name(), &y.name()),
-            ord => ord
-        });
+        self.sort(collator);
+        self.readdir = Some(readdir);
 
         self.cur = lookup
             .and_then(|name| self.queue.iter()
@@ -356,32 +348,34 @@ impl List {
             )
             .unwrap_or_default();
 
-        self.readdir = Some(readdir);
         self.update_window(space);
-
-        Ok(())
     }
 
-    fn fill(&mut self, collator: &Collator, filter: &Filter) -> anyhow::Result<()> {
-        let readdir = match self.readdir.take() {
-            Some(readdir) => readdir,
-            None => return Ok(())
-        };
+    fn fill(&mut self, path: &Path, collator: &Collator, filter: &Filter) {
+        let Some(readdir) = self.readdir.take() else { return };
 
-        for entry in readdir
-            .filter_map(Result::ok)
-            .filter(|entry| filter.matches(entry))
-        {
-            self.queue.push(Entry::new(entry));
+        for entry in readdir {
+            match entry {
+                Ok(entry) =>
+                    if filter.matches(&entry) {
+                        self.queue.push(Entry::new(entry));
+                    },
+
+                Err(err) =>
+                    if self.error.is_none() {
+                        self.error = Some((path.into(), err.to_string()));
+                    },
+            }
         }
 
+        self.sort(collator);
+    }
+
+    fn sort(&mut self, collator: &Collator) {
         self.queue.sort_by(|x, y| match Ord::cmp(&x.ty, &y.ty) {
-            Ordering::Equal =>
-                file_name_cmp(collator, &x.entry.file_name(), &y.entry.file_name()),
+            Ordering::Equal => file_name_cmp(collator, &x.name(), &y.name()),
             ord => ord
         });
-
-        Ok(())
     }
 
     fn update_window(&mut self, space: usize) {
@@ -398,6 +392,12 @@ impl List {
         self.cur = 0;
         self.queue.clear();
         self.readdir.take();
+        self.error = None;
+    }
+
+    pub fn error(&self) -> Option<(&Path, &str)> {
+        let (path, error) = self.error.as_ref()?;
+        Some((path.as_path(), error))
     }
 
     pub fn len(&self) -> usize {
@@ -533,20 +533,20 @@ fn test_path_selector() -> anyhow::Result<()> {
     assert_eq!(selector.current.queue.len(), 2);
     assert_eq!(selector.children.queue.len(), 1);
 
-    selector.down()?;
+    selector.down();
     assert_eq!(selector.current.cur, 1);
-    selector.right()?;
+    selector.right();
     assert_eq!(selector.current.cur, 0);
     assert_eq!(selector.path, dir.join("usr"));
     assert_eq!(selector.parent.queue.len(), 2);
     assert_eq!(selector.current.queue.len(), 1);
     assert_eq!(selector.children.queue.len(), 0);
 
-    selector.down()?;
+    selector.down();
     assert_eq!(selector.current.cur, 0);
-    selector.up()?;
+    selector.up();
     assert_eq!(selector.current.cur, 0);
-    selector.right()?;
+    selector.right();
     assert_eq!(selector.path, dir.join("usr").join("bin"));
     assert_eq!(selector.parent.queue.len(), 1);
     assert_eq!(selector.current.queue.len(), 0);
@@ -558,25 +558,67 @@ fn test_path_selector() -> anyhow::Result<()> {
     assert_eq!(selector.current.queue.len(), 0);
     assert_eq!(selector.children.queue.len(), 0);
 
-    selector.left()?;
+    selector.left();
     assert_eq!(selector.path, dir.join("home").join("user"));
     assert_eq!(selector.parent.queue.len(), 1);
     assert_eq!(selector.current.queue.len(), 1);
     assert_eq!(selector.children.queue.len(), 0);
 
-    selector.down()?;
+    selector.down();
     assert_eq!(selector.parent.queue.len(), 1);
     assert_eq!(selector.current.queue.len(), 1);
     assert_eq!(selector.children.queue.len(), 0);
 
-    selector.right()?;
+    selector.right();
     assert_eq!(selector.path, dir.join("home").join("user"));
 
-    selector.left()?;
+    selector.left();
     assert_eq!(selector.path, dir.join("home"));
     assert_eq!(selector.parent.queue.len(), 2);
     assert_eq!(selector.current.queue.len(), 1);
     assert_eq!(selector.children.queue.len(), 1);
+
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+
+        let locked = dir.join("usr").join("locked");
+        fs::create_dir_all(&locked)?;
+        let locked = ScopeGuard(locked, |locked| {
+            let _ = fs::set_permissions(locked, fs::Permissions::from_mode(0o755));
+        });
+
+        fs::set_permissions(locked.as_ref(), fs::Permissions::from_mode(0o000))?;
+
+        if fs::read_dir(locked.as_ref()).is_ok() {
+            return Ok(());
+        }
+
+        selector.clear();
+        selector.cd(&dir.join("usr"))?;
+        assert_eq!(selector.current.queue.len(), 2);
+
+        selector.current.cur = selector.current.queue.iter()
+            .position(|entry| entry.name() == OsStr::new("locked"))
+            .unwrap();
+        selector.update_children();
+
+        assert_eq!(selector.failed(), Some(locked.as_ref().as_path()));
+        assert_eq!(selector.children.queue.len(), 0);
+        assert!(selector.children.error().is_some());
+
+        selector.right();
+        assert_eq!(selector.path, *locked.as_ref());
+        assert_eq!(selector.current.queue.len(), 0);
+        assert!(selector.current.error().is_some());
+        assert_eq!(selector.parent.queue.len(), 2);
+        assert_eq!(selector.failed(), Some(locked.as_ref().as_path()));
+
+        selector.left();
+        assert_eq!(selector.path, dir.join("usr"));
+        assert_eq!(selector.current.queue.len(), 2);
+        assert_eq!(selector.failed(), Some(locked.as_ref().as_path()));
+        assert!(selector.children.error().is_some());
+    }
 
     Ok(())
 }

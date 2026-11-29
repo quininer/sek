@@ -302,12 +302,14 @@ const PATH_SELECTOR: (ElementImpl, ElementImpl, ElementImpl) = {
     fn info(shell: &Shell, n: u8) -> Option<layout::SpaceInfo> {
         matches!(shell.editor.mode, editor::Mode::Path)
             .then_some(())?;
-        let length = match n {
-            0 => shell.editor.path_selector.parent.len(),
-            1 => shell.editor.path_selector.current.len(),
-            2 => shell.editor.path_selector.children.len(),
+        let line = match n {
+            0 => &shell.editor.path_selector.parent,
+            1 => &shell.editor.path_selector.current,
+            2 => &shell.editor.path_selector.children,
             _ => unreachable!()
         };
+
+        let length = line.len().max(line.error().is_some() as usize);
         Some(layout::SpaceInfo { length, cursor: None })        
     }
 
@@ -330,17 +332,23 @@ const PATH_SELECTOR: (ElementImpl, ElementImpl, ElementImpl) = {
         };
 
         let config = shell.config.borrow();
-        let mut count = 0;
+        let failed = shell.editor.path_selector.failed();
+        let mut rows: u16 = 0;
 
         let mut iter = list.take(layout.size.1.into()).peekable();
 
         while let Some((hint, entry)) = iter.next() {
             let name = entry.name();
+            rows += 1;
 
-            let color = match entry.type_() {
-                EntryType::Dir => config.theme.variable.color(),
-                EntryType::File => Some(style::Color::White),
-                EntryType::Other => config.theme.single_str.color()
+            let color = if failed.is_some_and(|failed| failed == entry.path()) {
+                config.theme.error.color()
+            } else {
+                match entry.type_() {
+                    EntryType::Dir => config.theme.variable.color(),
+                    EntryType::File => Some(style::Color::White),
+                    EntryType::Other => config.theme.single_str.color()
+                }
             };
 
             let color = if hint {
@@ -368,14 +376,34 @@ const PATH_SELECTOR: (ElementImpl, ElementImpl, ElementImpl) = {
 
             if iter.peek().is_some() {
                 queue!(term, style::Print('\n'))?;
-                count += 1;
             }
+        }
+
+        if rows == 0
+            && let Some((_, err)) = list.error().filter(|_| layout.size.1 != 0)
+        {
+            let color = style::Colors::new(
+                config.theme.error.color().unwrap_or(style::Color::Red),
+                style::Color::Reset
+            );
+
+            queue!(term,
+                style::SetColors(color),
+                style::Print(LimitAndFill(
+                    err.chars(),
+                    Some(' '),
+                    layout.size.0.saturating_sub(1).into()
+                )),
+                style::ResetColor,
+            )?;
+
+            rows = 1;
         }
 
         queue!(term, cursor::MoveToColumn(layout.range.end.x))?;
 
         current.x = layout.range.end.x;
-        current.y += count;
+        current.y += rows.saturating_sub(1);
         Ok(())      
     }
 
