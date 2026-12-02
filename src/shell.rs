@@ -108,9 +108,11 @@ async fn runloop(
 ) -> anyhow::Result<()> {
     use crate::ipc;
 
-    let size = terminal::size()?;
+    // the size is read once the signal source exists: a resize that lands in
+    // between the two would otherwise be lost with nothing to report it
     let mut reader = EventStream::new();
     let mut reader = Pin::new(&mut reader);
+    let size = terminal::size()?;
     let mut ipcbuf = Vec::new();
 
     let mut renderer = <Renderer<_>>::new(size, || stdout.lock());
@@ -219,6 +221,35 @@ async fn input(mut reader: Pin<&mut EventStream>) -> Option<io::Result<Event>> {
     }).await
 }
 
+fn apply_size<T: TermTarget>(
+    shell: &mut Shell,
+    renderer: &mut Renderer<T>,
+    error_renderer: &mut Option<annotate_snippets::Renderer>,
+    size: (u16, u16),
+) {
+    if renderer.size == size {
+        return;
+    }
+
+    renderer.size = size;
+
+    if let Some(render) = error_renderer.as_mut() {
+        *render = annotate_snippets::Renderer::styled()
+            .term_width(renderer.size.0.into());
+    }
+
+    match shell.editor.mode {
+        Mode::Path => {
+            shell.editor.path_selector.set_space(renderer.size.1.into());
+        },
+        Mode::Complete => {
+            shell.editor.complete_selector.set_space(renderer.size);
+            shell.editor.complete_selector.update();
+        },
+        _ => ()
+    }
+}
+
 async fn process_input<T: TermTarget>(
     shell: &mut Shell,
     renderer: &mut Renderer<T>,
@@ -226,27 +257,8 @@ async fn process_input<T: TermTarget>(
     ipcbuf: &mut Vec<u8>,
     event: Event
 ) -> anyhow::Result<bool> {
-    if let Event::Resize(x, y) = &event
-        && renderer.size != (*x, *y)
-    {
-        renderer.size = (*x, *y);
-
-        if let Some(render) = error_renderer.as_mut() {
-            *render = annotate_snippets::Renderer::styled()
-                .term_width(renderer.size.0.into());
-        }
-
-        match shell.editor.mode {
-            Mode::Path => {
-                shell.editor.path_selector.set_space(renderer.size.1.into());
-            },
-            Mode::Complete => {
-                shell.editor.complete_selector.set_space(renderer.size);
-                shell.editor.complete_selector.update();
-            },
-            _ => ()
-        }
-
+    if let Event::Resize(x, y) = &event {
+        apply_size(shell, renderer, error_renderer, (*x, *y));
         return Ok(true);
     }
 
@@ -376,6 +388,12 @@ async fn process_input<T: TermTarget>(
 
                 execute::execute(shell, input, cmd).await
             };
+
+            // a resize is signalled to the terminal's foreground process group,
+            // which what just ran held, so ask rather than wait to be told
+            if let Ok(size) = terminal::size() {
+                apply_size(shell, renderer, error_renderer, size);
+            }
 
             let code = result.as_ref().ok().map(|status| status.code()).unwrap_or(-1);
             let _ = ipc::end_execute(shell.ipc.as_ref(), ipcbuf, request_id, code).await;
