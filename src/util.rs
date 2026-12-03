@@ -203,22 +203,32 @@ pub fn is_contains(haystack: &[u8], needle: &str, case_sensitive: bool)
     }
 }
 
+/// There is no job control, so nothing could resume a stopped process: the stop
+/// signals stay ignored, and the ignore is inherited across exec.
 #[cfg(unix)]
-pub fn setup_signal_handler() -> io::Result<()> {
-    let mut result = 0;
-    
+const STOP_SIGNALS: [libc::c_int; 3] = [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU];
+
+#[cfg(unix)]
+unsafe fn set_signal(sig: libc::c_int, handler: libc::sighandler_t) -> libc::c_int {
     unsafe {
         let mut act: libc::sigaction = std::mem::zeroed();
         act.sa_flags = 0;
         libc::sigemptyset(&mut act.sa_mask);
+        act.sa_sigaction = handler;
 
-        // ignore
-        act.sa_sigaction = libc::SIG_IGN;
+        libc::sigaction(sig, &act, std::ptr::null_mut())
+    }
+}
 
-        let nullptr = std::ptr::null_mut();
-        result |= libc::sigaction(libc::SIGTSTP, &act, nullptr);
-        result |= libc::sigaction(libc::SIGTTOU, &act, nullptr);
-        result |= libc::sigaction(libc::SIGINT, &act, nullptr);
+#[cfg(unix)]
+pub fn setup_signal_handler() -> io::Result<()> {
+    let mut result = 0;
+
+    unsafe {
+        for sig in STOP_SIGNALS {
+            result |= set_signal(sig, libc::SIG_IGN);
+        }
+        result |= set_signal(libc::SIGINT, libc::SIG_IGN);
     }
 
     if result == 0 {
@@ -228,19 +238,10 @@ pub fn setup_signal_handler() -> io::Result<()> {
     }
 }
 
+/// The only disposition a child gets back: Ctrl-C must terminate it.
 #[cfg(unix)]
-pub fn reset_signal_ignore() {
+pub fn restore_sigint() {
     unsafe {
-        let mut act: libc::sigaction = std::mem::zeroed();
-        act.sa_flags = 0;
-        libc::sigemptyset(&mut act.sa_mask);
-
-        // ignore
-        act.sa_sigaction = libc::SIG_DFL;
-
-        let nullptr = std::ptr::null_mut();
-        libc::sigaction(libc::SIGTSTP, &act, nullptr);
-        libc::sigaction(libc::SIGTTOU, &act, nullptr);
-        libc::sigaction(libc::SIGINT, &act, nullptr);
+        set_signal(libc::SIGINT, libc::SIG_DFL);
     }
 }

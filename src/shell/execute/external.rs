@@ -121,7 +121,7 @@ impl Morgue {
     pub fn spawn(&self, cmd: &mut Command, leader: Option<&Leader>) -> io::Result<Child> {
         #[cfg(unix)] {
             use std::os::unix::process::CommandExt;
-            use crate::util::reset_signal_ignore;
+            use crate::util::restore_sigint;
 
             let pgid = leader
                 .map(|leader| leader.pgid.get().unwrap_or_default())
@@ -136,7 +136,7 @@ impl Morgue {
                         libc::tcsetpgrp(libc::STDIN_FILENO, libc::getpid());
                     }
 
-                    reset_signal_ignore();
+                    restore_sigint();
 
                     Ok(())
                 });
