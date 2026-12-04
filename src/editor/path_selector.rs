@@ -484,13 +484,15 @@ impl List {
 
 impl Entry {
     pub fn new(entry: DirEntry) -> Entry {
-        let mut ty = entry.file_type().ok();
+        let file_type = entry.file_type().ok();
 
-        if ty.is_some_and(|ty| ty.is_symlink()) {
-            ty = fs::metadata(entry.path())
+        let ty = if file_type.is_some_and(|ty| ty.is_symlink()) {
+            fs::metadata(entry.path())
                 .map(|metadata| metadata.file_type())
-                .ok();
-        }
+                .ok()
+        } else {
+            file_type
+        };
 
         let ty = match ty {
             Some(ty) if ty.is_dir() => EntryType::Dir,
@@ -507,6 +509,12 @@ impl Entry {
 
     pub fn type_(&self) -> EntryType {
         self.ty
+    }
+
+    pub fn is_symlink(&self) -> bool {
+        self.entry.file_type()
+            .ok()
+            .is_some_and(|ty| ty.is_symlink())
     }
 
     pub fn name(&self) -> Cow<'_, OsStr> {
