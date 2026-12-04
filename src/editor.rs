@@ -5,7 +5,7 @@ pub mod ui;
 pub mod path_selector;
 pub mod complete;
 
-use std::path::Path;
+use std::path::{ Path, PathBuf };
 use std::cell::RefCell;
 use anyhow::Context;
 use crossterm::event::{ Event, KeyCode, KeyEvent, KeyModifiers as KM };
@@ -95,6 +95,7 @@ pub enum StepAction {
     SelectorHiddenToggle,
     SelectorCaseSensitiveToggle,
     SelectorRefresh,
+    SelectorToggle,
     SearchDown,
     SearchUp,
 }
@@ -311,7 +312,10 @@ impl Editor {
                 (None, KeyCode::Char('N')) if matches!(self.mode, Mode::Path | Mode::Complete)
                     => StepAction::SearchUp,
 
-                (None, KeyCode::Char(' ')) if matches!(self.mode, Mode::Path | Mode::Complete)
+                (None, KeyCode::Char(' ')) if matches!(self.mode, Mode::Path)
+                    => StepAction::SelectorToggle,
+
+                (None, KeyCode::Char(' ')) if matches!(self.mode, Mode::Complete)
                     => StepAction::ExecuteSpace,
 
                 (None, KeyCode::Backspace) if matches!(self.mode, Mode::Path | Mode::Complete)
@@ -546,43 +550,66 @@ impl Editor {
                 use std::path::Component;
                 use crate::util::path::EscapePath;
 
-                if let Some(path) = self.path_selector.selected() {
-                    let env = env.borrow();
-                    let pathbuf;
-                    let selected = self.insert.selected();
+                let fallback = self.path_selector.selected();
+                let paths: &[PathBuf] = if self.path_selector.has_selection() {
+                    self.path_selector.selection()
+                } else {
+                    match &fallback {
+                        Some(path) => std::slice::from_ref(path),
+                        None => &[]
+                    }
+                };
 
-                    let path = if selected.starts_with('$') || selected.starts_with('/') {
-                        &path
-                    } else if let Ok(subpath) = path.strip_prefix(env.pwd()) {
-                        subpath
-                    } else if env.pwd().components()
-                        .zip(path.components().chain(iter::repeat(Component::CurDir)))
-                        .skip_while(|(x, y)| x == y)
-                        .count() <= 2
-                        && let Some(diff) = pathdiff::diff_paths(&path, env.pwd())
-                    {
-                        pathbuf = diff;
-                        &pathbuf
-                    } else {
-                        &path
+                if !paths.is_empty() {
+                    let env = env.borrow();
+                    let absolute = {
+                        let selected = self.insert.selected();
+                        selected.starts_with('$') || selected.starts_with('/')
                     };
-                    
-                    let path = path
-                        .to_str()
-                        .context("non-utf8 path are unsupported")?;
-                    let path = if !path.is_empty() {
-                        EscapePath(path).to_string()
-                    } else {
-                        ".".into()
-                    };
+
+                    let mut joined = String::new();
+
+                    for (i, path) in paths.iter().enumerate() {
+                        let pathbuf;
+                        let path = if absolute {
+                            path.as_path()
+                        } else if let Ok(subpath) = path.strip_prefix(env.pwd()) {
+                            subpath
+                        } else if env.pwd().components()
+                            .zip(path.components().chain(iter::repeat(Component::CurDir)))
+                            .skip_while(|(x, y)| x == y)
+                            .count() <= 2
+                            && let Some(diff) = pathdiff::diff_paths(path, env.pwd())
+                        {
+                            pathbuf = diff;
+                            pathbuf.as_path()
+                        } else {
+                            path.as_path()
+                        };
+
+                        let path = path
+                            .to_str()
+                            .context("non-utf8 path are unsupported")?;
+
+                        if i != 0 {
+                            joined.push(' ');
+                        }
+
+                        if !path.is_empty() {
+                            joined.push_str(&EscapePath(path).to_string());
+                        } else {
+                            joined.push('.');
+                        }
+                    }
+
                     if self.insert.cursor().is_empty() {
-                        self.insert.push_str(&path);
+                        self.insert.push_str(&joined);
                     } else {
-                        self.insert.replace_in_selection(&path, None);
+                        self.insert.replace_in_selection(&joined, None);
                     }
                     self.suggestion.clear();
                     self.mode = Mode::Insert;
-                }                
+                }
             },
 
             Execute if matches!(self.mode, Mode::Complete) => {
@@ -701,6 +728,9 @@ impl Editor {
 
             SelectorRefresh if matches!(self.mode, Mode::Path)
                 => self.path_selector.refresh(),
+
+            SelectorToggle if matches!(self.mode, Mode::Path)
+                => self.path_selector.toggle_selection(),
             SelectorRefresh if matches!(self.mode, Mode::Complete)
                 => return Ok(Action::Completion),
 

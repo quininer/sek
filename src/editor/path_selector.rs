@@ -18,6 +18,7 @@ pub struct PathSelector {
     space: usize,
     path: PathBuf,
     filter: Filter,
+    selection: Vec<PathBuf>,
     pub search: String,
     pub parent: List,
     pub current: List,
@@ -65,6 +66,7 @@ impl PathSelector {
             space: 0,
             path: PathBuf::new(),
             filter: Filter::default(),
+            selection: Vec::new(),
             search: String::new(),
             parent: List::default(),
             current: List::default(),
@@ -92,6 +94,30 @@ impl PathSelector {
         self.filter.case_sensitive = !self.filter.case_sensitive;
     }
 
+    pub fn toggle_selection(&mut self) {
+        let Some(path) = self.current.queue.get(self.current.cur)
+            .map(|entry| entry.path())
+        else { return };
+
+        match self.selection.iter().position(|x| x == &path) {
+            Some(i) => { self.selection.remove(i); },
+            None => self.selection.push(path),
+        }
+    }
+
+    pub fn has_selection(&self) -> bool {
+        !self.selection.is_empty()
+    }
+
+    pub fn selection(&self) -> &[PathBuf] {
+        &self.selection
+    }
+
+    pub fn is_selected(&self, entry: &Entry) -> bool {
+        self.selection.iter()
+            .any(|path| path.as_path() == entry.path().as_path())
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -103,6 +129,7 @@ impl PathSelector {
     pub fn clear(&mut self) {
         self.path.clear();
         self.filter = Filter::default();
+        self.selection.clear();
         self.parent.clear();
         self.current.clear();
         self.children.clear();
@@ -115,6 +142,7 @@ impl PathSelector {
         }
 
         self.path = self.path.join(path).canonicalize()?;
+        self.selection.clear();
 
         self.update_parent();
         self.current.cd(&self.collator, &self.path, None, &self.filter, true, self.space);

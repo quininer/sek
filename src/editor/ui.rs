@@ -394,6 +394,8 @@ const PATH_SELECTOR: (ElementImpl, ElementImpl, ElementImpl) = {
 
             let color = if failed.is_some_and(|failed| failed == entry.path()) {
                 config.theme.error.color()
+            } else if shell.editor.path_selector.is_selected(entry) {
+                Some(style::Color::Yellow)
             } else if entry.is_symlink() {
                 Some(style::Color::Cyan)
             } else {
