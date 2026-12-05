@@ -157,6 +157,7 @@ impl PathSelector {
     }
 
     pub fn refresh(&mut self) {
+        self.selection.clear();
         self.update_parent();
         self.reload();
     }
