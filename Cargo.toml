@@ -57,7 +57,7 @@ fst = "0.4"
 
 # daemon
 cbor4ii = { version = "1", features = [ "serde1", "use_std" ] }
-jiff = { version = "0.2", default-features = false, features = [ "std", "serde" ] }
+jiff = { version = "1", default-features = false, features = [ "std", "serde" ] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

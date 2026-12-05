@@ -7,10 +7,9 @@ edition = "2024"
 sek-protocol = { path = "../../protocol" }
 
 anyhow = "1"
-argh = { version = "0.1", default-features = false, features = [ "help" ] }
 directories = "6"
 cbor4ii = { version = "1", features = [ "serde1", "use_std" ] }
-jiff = { version = "0.2", default-features = false, features = [ "std", "serde" ] }
+jiff = { version = "1", default-features = false, features = [ "std", "serde" ] }
 time = { version = "0.3", default-features = false }
 atuin-client = { version = "18", default-features = false }
 
