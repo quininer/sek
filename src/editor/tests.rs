@@ -34,7 +34,7 @@ fn path_mode_shell(deep: &std::path::Path, confpath: std::path::PathBuf) -> anyh
     ui.layout[ui.path_selector].hidden = false;
     ui.layout[ui.tail].justify = Justify::Stretch;
 
-    shell.editor.path_selector.set_space(24);
+    shell.editor.path_selector.set_space(24, false);
     shell.editor.path_selector.cd(deep)?;
 
     Ok(shell)

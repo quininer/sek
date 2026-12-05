@@ -189,7 +189,8 @@ impl CompletionType {
                 shell.editor.command.clear();
                 shell.editor.path_selector.search = prefix.into();
                 shell.editor.path_selector.set_glob(None);
-                shell.editor.path_selector.set_space(renderer.size.1.into());
+                shell.editor.path_selector
+                    .set_space(renderer.size.1.into(), shell.editor.fullscreen);
                 shell.editor.path_selector.cd(dir)?;
                 shell.editor.insert.select_span(select);
                 shell.editor.mode = Mode::Path;

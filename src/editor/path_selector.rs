@@ -74,8 +74,16 @@ impl PathSelector {
         })
     }
 
-    pub fn set_space(&mut self, space: usize) {
-        self.space = space.saturating_sub(3).div_ceil(2);
+    pub fn set_space(&mut self, space: usize, fullscreen: bool) {
+        self.space = if fullscreen {
+            space.saturating_sub(3)
+        } else {
+            space.saturating_sub(3).div_ceil(2)
+        };
+
+        self.parent.update_window(self.space);
+        self.current.update_window(self.space);
+        self.children.update_window(self.space);
     }
 
     pub fn set_glob(&mut self, glob: Option<glob::Pattern>) {
@@ -584,7 +592,7 @@ fn test_path_selector() -> anyhow::Result<()> {
     fs::write(dir.join("home").join("user").join("sek"), "石")?;
 
     let mut selector = PathSelector::new()?;
-    selector.set_space(128);
+    selector.set_space(128, false);
 
     selector.cd(dir)?;
     assert_eq!(selector.path, dir);

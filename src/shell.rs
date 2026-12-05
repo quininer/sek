@@ -240,7 +240,8 @@ fn apply_size<T: TermTarget>(
 
     match shell.editor.mode {
         Mode::Path => {
-            shell.editor.path_selector.set_space(renderer.size.1.into());
+            shell.editor.path_selector
+                .set_space(renderer.size.1.into(), shell.editor.fullscreen);
         },
         Mode::Complete => {
             shell.editor.complete_selector.set_space(renderer.size);

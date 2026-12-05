@@ -34,6 +34,8 @@ pub struct Editor {
     // the insert mode position was entered with `a`, leaving insert mode
     // moves the cursor back onto the char `a` appended to
     restore_cursor: bool,
+    // the path selector takes the whole screen below the input, `f` toggles
+    pub fullscreen: bool,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
@@ -99,6 +101,7 @@ pub enum StepAction {
     SelectorCaseSensitiveToggle,
     SelectorRefresh,
     SelectorToggle,
+    SelectorFullscreen,
     SearchDown,
     SearchUp,
 }
@@ -124,6 +127,7 @@ impl Editor {
             suggestion: Suggestion::default(),
             clipboard: String::new(),
             restore_cursor: false,
+            fullscreen: false,
         })
     }
 
@@ -308,6 +312,8 @@ impl Editor {
                     => StepAction::SelectorCaseSensitiveToggle,
                 (None, KeyCode::Char('r')) if matches!(self.mode, Mode::Path | Mode::Complete)
                     => StepAction::SelectorRefresh,
+                (None, KeyCode::Char('f')) if matches!(self.mode, Mode::Path)
+                    => StepAction::SelectorFullscreen,
                 (None, KeyCode::Char('q')) if matches!(self.mode, Mode::Path | Mode::Complete)
                     => StepAction::Cancel,
                 (None, KeyCode::Char('n')) if matches!(self.mode, Mode::Path | Mode::Complete)
@@ -732,6 +738,9 @@ impl Editor {
             SelectorRefresh if matches!(self.mode, Mode::Path)
                 => self.path_selector.refresh(),
 
+            SelectorFullscreen if matches!(self.mode, Mode::Path)
+                => self.fullscreen = !self.fullscreen,
+
             SelectorToggle if matches!(self.mode, Mode::Path)
                 => self.path_selector.toggle_selection(),
             SelectorRefresh if matches!(self.mode, Mode::Complete)
@@ -796,7 +805,7 @@ impl Editor {
         Ok(Action::Continue)
     }
 
-    pub fn mode_switch<T: TermTarget>(&mut self, prev_mode: Mode, _renderer: &mut Renderer<T>)
+    pub fn mode_switch<T: TermTarget>(&mut self, prev_mode: Mode, renderer: &mut Renderer<T>)
         -> anyhow::Result<()>
     {
         if matches!((prev_mode, self.mode), (Mode::Insert, Mode::Normal))
@@ -811,25 +820,34 @@ impl Editor {
             self.restore_cursor = false;
         }
 
-        match (prev_mode, self.mode) {
-            (x, y) if x == y => (),
-            (_, Mode::Path) => {
-                if self.ui.layout[self.ui.tail].justify != layout::Justify::Stretch {
-                    self.ui.layout[self.ui.tail].justify = layout::Justify::Stretch;
-                }                
-                
+        match self.mode {
+            Mode::Path => {
+                self.path_selector.set_space(
+                    renderer.size.1.into(), self.fullscreen
+                );
+
+                let justify = if self.fullscreen {
+                    layout::Justify::End
+                } else {
+                    layout::Justify::Stretch
+                };
+
+                if self.ui.layout[self.ui.tail].justify != justify {
+                    self.ui.layout[self.ui.tail].justify = justify;
+                }
+
                 if self.ui.layout[self.ui.path_selector].hidden {
                     self.ui.layout[self.ui.path_selector].hidden = false;
                 }
             },
-            (_, Mode::Complete) => {
+            Mode::Complete => {
                 debug_assert_ne!(prev_mode, Mode::Path);
-                
+
                 if self.ui.layout[self.ui.complete_selector].hidden {
                     self.ui.layout[self.ui.complete_selector].hidden = false;
                 }
             },
-            (..) => {
+            _ => {
                 if self.ui.layout[self.ui.tail].justify != layout::Justify::Start {
                     self.ui.layout[self.ui.tail].justify = layout::Justify::Start;
                 }
