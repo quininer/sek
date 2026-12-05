@@ -33,6 +33,16 @@ impl Flow {
         }
     }
 
+    /// counts the walk `Visible` draws: hidden characters gone, control
+    /// characters as U+FFFD, and they break no rows
+    pub fn visible_text(&mut self, text: &str, width: u16) {
+        for c in text.chars() {
+            if let Some(c) = visible(c) {
+                self.advance(cell(c), width);
+            }
+        }
+    }
+
     pub(crate) fn advance(&mut self, cells: u16, width: u16) {
         if cells == 0 {
             return;
@@ -54,56 +64,65 @@ pub fn cell(c: char) -> u16 {
     visible(c).and_then(|c| c.width()).unwrap_or_default() as u16
 }
 
-pub fn flow(text: &str, col: u16, width: u16) -> Flow {
-    let mut flow = Flow::start(col);
-    flow.text(text, width);
-    flow
-}
+#[cfg(test)]
+mod test {
+    use super::*;
 
-#[test]
-fn test_flow() {
-    let width = 10;
+    #[test]
+    fn test_flow() {
+        let width = 10;
 
-    assert_eq!(flow("", 0, width), Flow { rows: 1, col: 0 });
-    assert_eq!(flow("abc", 4, width), Flow { rows: 1, col: 7 });
-    assert_eq!(flow("0123456789a", 0, width), Flow { rows: 2, col: 1 });
-    assert_eq!(flow("0123456789", 0, width), Flow { rows: 1, col: 10 });
+        for (text, col, expected) in [
+            ("", 0, Flow { rows: 1, col: 0 }),
+            ("abc", 4, Flow { rows: 1, col: 7 }),
+            ("0123456789a", 0, Flow { rows: 2, col: 1 }),
+            ("0123456789", 0, Flow { rows: 1, col: 10 }),
+            ("012345678中", 0, Flow { rows: 2, col: 2 }),
+            ("a\u{200b}b\u{ad}", 0, Flow { rows: 1, col: 2 }),
+            ("a\u{7}b", 0, Flow { rows: 1, col: 3 }),
+            ("ab\ncd", 0, Flow { rows: 2, col: 2 }),
+            ("ab\n\ncd", 0, Flow { rows: 3, col: 2 }),
+            ("0123456789\n01", 0, Flow { rows: 2, col: 2 }),
 
-    assert_eq!(flow("012345678中", 0, width), Flow { rows: 2, col: 2 });
-    assert_eq!(flow("a\u{200b}b\u{ad}", 0, width), Flow { rows: 1, col: 2 });
-    assert_eq!(flow("a\u{7}b", 0, width), Flow { rows: 1, col: 3 });
+            // the break is deferred: only what follows a filled row is on the next one
+            ("0123456789ab", 0, Flow { rows: 2, col: 2 }),
+        ] {
+            let mut flow = Flow::start(col);
+            flow.text(text, width);
+            assert_eq!(flow, expected, "{text:?}");
+        }
 
-    assert_eq!(flow("ab\ncd", 0, width), Flow { rows: 2, col: 2 });
-    assert_eq!(flow("ab\n\ncd", 0, width), Flow { rows: 3, col: 2 });
-    assert_eq!(flow("0123456789\n01", 0, width), Flow { rows: 2, col: 2 });
+        // width 0 never wraps
+        let mut flow = Flow::start(0);
+        flow.text("0123", 0);
+        assert_eq!(flow, Flow { rows: 1, col: 4 });
+    }
 
-    // the break is deferred: only what follows a filled row is on the next one
-    assert_eq!(flow("0123456789", 0, width), Flow { rows: 1, col: 10 });
-    assert_eq!(flow("0123456789ab", 0, width), Flow { rows: 2, col: 2 });
-    assert_eq!(flow("0123", 0, 0), Flow { rows: 1, col: 4 });
-}
+    /// the input area counts parts but draws one stream
+    #[test]
+    fn test_flow_counts_the_same_whole_or_in_pieces() {
+        let parts = [
+            "", "a", "中", "\n", "\n\n", "0123456789", "012345678中", "a\u{200b}b", "a\u{7}b"
+        ];
 
-/// the input area counts parts but draws one stream
-#[test]
-fn test_flow_counts_the_same_whole_or_in_pieces() {
-    let parts = [
-        "", "a", "中", "\n", "\n\n", "0123456789", "012345678中", "a\u{200b}b", "a\u{7}b"
-    ];
+        for width in [1u16, 3, 7, 10] {
+            for a in parts {
+                for b in parts {
+                    for c in parts {
+                        let mut pieces = Flow::start(0);
+                        pieces.text(a, width);
+                        pieces.text(b, width);
+                        pieces.text(c, width);
 
-    for width in [1u16, 3, 7, 10] {
-        for a in parts {
-            for b in parts {
-                for c in parts {
-                    let mut pieces = Flow::start(0);
-                    pieces.text(a, width);
-                    pieces.text(b, width);
-                    pieces.text(c, width);
+                        let mut whole = String::from(a);
+                        whole.push_str(b);
+                        whole.push_str(c);
 
-                    let mut whole = String::from(a);
-                    whole.push_str(b);
-                    whole.push_str(c);
+                        let mut expected = Flow::start(0);
+                        expected.text(&whole, width);
 
-                    assert_eq!(pieces, flow(&whole, 0, width), "{a:?}{b:?}{c:?} at {width}");
+                        assert_eq!(pieces, expected, "{a:?}{b:?}{c:?} at {width}");
+                    }
                 }
             }
         }

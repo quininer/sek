@@ -581,8 +581,11 @@ fn test_term_flow_writer() {
         let width = 10;
         let (buf, flow) = painted(text, width);
 
+        let mut expected = Flow::start(0);
+        expected.text(text, width);
+
         assert_eq!(String::from_utf8_lossy(&buf), drawn(text), "{text:?}");
-        assert_eq!(flow, crate::editor::flow::flow(text, 0, width), "{text:?}");
+        assert_eq!(flow, expected, "{text:?}");
     }
 
     let styled = "\x1b[31mred\x1b[0m";

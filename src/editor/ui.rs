@@ -5,7 +5,7 @@ use crate::ui::layout::{ self, Layout, Axis, Justify };
 use crate::util::RefWriter;
 use crate::util::arena::Id;
 use crate::shell::Shell;
-use crate::editor::flow::{ Flow, flow };
+use crate::editor::flow::Flow;
 use crate::ui::render::{ ElementImpl, Fill, LimitAndFill, TermFlowWriter, Visible, visible, visible_width, prompt_fit };
 
 pub struct Editor {
@@ -348,11 +348,12 @@ const PATH_LINE: ElementImpl = ElementImpl {
         matches!(shell.editor.mode, editor::Mode::Path)
             .then(|| {
                 let path = shell.editor.path_selector.path().to_string_lossy();
-                let mut flow = flow(&path, 0, avail.0);
+                let mut flow = Flow::start(0);
+                flow.visible_text(&path, avail.0);
                 if let Some(name) = shell.editor.path_selector.selected_name() {
                     let name = name.to_string_lossy();
                     flow.text(path_separator(shell), avail.0);
-                    flow.text(&name, avail.0);
+                    flow.visible_text(&name, avail.0);
                 }
                 layout::Measure::flowed(flow.rows, None)
             })
