@@ -238,10 +238,17 @@ pub fn setup_signal_handler() -> io::Result<()> {
     }
 }
 
-/// The only disposition a child gets back: Ctrl-C must terminate it.
+/// The dispositions a child gets back: Ctrl-C must terminate it, and a
+/// background grandchild (a pager, say) must not be able to reset the tty mode.
 #[cfg(unix)]
-pub fn restore_sigint() {
+pub fn restore_child_signals() {
     unsafe {
         set_signal(libc::SIGINT, libc::SIG_DFL);
+        // The kernel lets a background process change the tty mode whenever
+        // SIGTTOU is ignored, and only blocks it (EIO on an orphaned group)
+        // when the disposition is default. SIGTSTP and SIGTTIN stay ignored:
+        // nothing could resume a stopped process, and an ignored SIGTTIN at
+        // least fails a background read instead of stopping it.
+        set_signal(libc::SIGTTOU, libc::SIG_DFL);
     }
 }

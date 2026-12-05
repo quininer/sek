@@ -121,7 +121,7 @@ impl Morgue {
     pub fn spawn(&self, cmd: &mut Command, leader: Option<&Leader>) -> io::Result<Child> {
         #[cfg(unix)] {
             use std::os::unix::process::CommandExt;
-            use crate::util::restore_sigint;
+            use crate::util::restore_child_signals;
 
             let pgid = leader
                 .map(|leader| leader.pgid.get().unwrap_or_default())
@@ -136,7 +136,7 @@ impl Morgue {
                         libc::tcsetpgrp(libc::STDIN_FILENO, libc::getpid());
                     }
 
-                    restore_sigint();
+                    restore_child_signals();
 
                     Ok(())
                 });
@@ -192,13 +192,21 @@ impl Morgue {
         }
 
         #[cfg(unix)]
-        if leader.pgid.get().is_some() {
+        if let Some(pgid) = leader.pgid.get() {
             use std::os::fd::AsRawFd;
 
             unsafe {
                 if libc::tcsetpgrp(io::stdin().as_raw_fd(), self.pgid) != 0 {
                     return Err(io::Error::last_os_error());
                 }
+
+                // the job may still have members with a tty read blocked; the
+                // kernel only applies job control at the start of a read, so
+                // such a read would swallow the next keystroke. SIGWINCH wakes
+                // them into re-checking, now that the group is in the
+                // background. Its default is ignore, so survivors that do not
+                // read the tty are unaffected.
+                libc::killpg(pgid, libc::SIGWINCH);
             }
         }
 
