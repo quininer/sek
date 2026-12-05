@@ -1,0 +1,24 @@
+[package]
+name = "seksh-neural-daemon"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+sek-protocol = { path = "../../protocol" }
+
+anyhow = "1"
+directories = "6"
+serde = { version = "1", features = [ "derive" ] }
+slotmap = "1"
+nalgebra = "0.33"
+cbor4ii = { version = "1", features = [ "serde1", "use_std" ] }
+jiff = { version = "1", default-features = false, features = [ "std", "serde" ] }
+
+tokio = { version = "1", features = [
+  "rt", "io-util", "sync", "net", "time", "signal", "macros",
+] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

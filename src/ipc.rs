@@ -203,7 +203,10 @@ pub async fn start_execute(
     }
 
     let request_id = client.borrow_mut()
-        .send_msg(ipcbuf, ClientMessageData::StartExecute { command })
+        .send_msg(ipcbuf, ClientMessageData::StartExecute {
+            command,
+            accepted: None,
+        })
         .await?;
     Ok(Some(request_id))
 }

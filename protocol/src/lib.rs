@@ -7,6 +7,12 @@ pub type RequestId = NonZeroU64;
 
 pub const FILENAME: &str = "sek.ipc";
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptSource {
+    Suggest,
+    History,
+}
+
 #[derive(Serialize, Deserialize)]
 #[derive(Debug)]
 pub struct ClientMessage<'a> {
@@ -42,6 +48,7 @@ pub enum ClientMessageData<'a> {
     },
     StartExecute {
         command: &'a str,
+        accepted: Option<AcceptSource>,
     },
     EndExecute {
         request_id: RequestId,

@@ -1,0 +1,109 @@
+use std::collections::HashMap;
+use std::path::Path;
+use tracing::info;
+
+use crate::nn::{ Features, Network, Rng };
+use crate::stats::{ Event, QueryContext, Stats, RECENT_LIMIT };
+use crate::store;
+
+const LR: f32 = 3e-3;
+const MAX_EPOCHS: usize = 30;
+const PLATEAU: usize = 3;
+
+// Scan the full log history, build stats and learning-to-rank samples,
+// train the network and persist model, stats and scan offsets
+pub fn train(dir: &Path) -> anyhow::Result<()> {
+    // fixed seed so the same history always yields the same model
+    let mut rng = Rng::new(0);
+
+    let mut stats = Stats::default();
+    let mut samples: Vec<(Features, f32)> = Vec::new();
+    let mut pool: Vec<String> = Vec::new();
+    let mut recent: HashMap<String, Vec<String>> = HashMap::new();
+
+    let mut offsets = store::scan(dir, None, |event: Event| {
+        let recent_commands: Vec<&str> = recent.get(&event.session_id)
+            .map(|list| list.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        let ctx = QueryContext {
+            now: event.time,
+            cwd: &event.cwd,
+            recent: &recent_commands,
+        };
+
+        // positive: the command actually executed, with features as of now
+        samples.push((stats.features(&event.command, &ctx), 1.0));
+
+        // negative: a random other command
+        if pool.len() >= 2 {
+            for _ in 0..3 {
+                let other = &pool[(rng.next_u64() % pool.len() as u64) as usize];
+                if other != &event.command {
+                    samples.push((stats.features(other, &ctx), -1.0));
+                    break;
+                }
+            }
+        }
+
+        stats.observe(&event);
+        pool.push(event.command.clone());
+
+        let list = recent.entry(event.session_id.clone()).or_default();
+        list.insert(0, event.command.clone());
+        list.truncate(RECENT_LIMIT);
+    })?;
+
+    if samples.is_empty() {
+        info!("no training samples");
+        return Ok(());
+    }
+
+    let mut network = Network::zeros();
+    network.random(&mut rng);
+
+    let mut best = network;
+    let mut best_error = f32::INFINITY;
+    let mut plateau = 0;
+
+    for epoch in 0..MAX_EPOCHS {
+        shuffle(&mut samples, &mut rng);
+
+        let mut error = 0.0;
+        for (features, target) in &samples {
+            error += network.train_sample(features, *target, LR);
+        }
+        error /= samples.len() as f32;
+
+        info!(epoch, error, best_error, "train epoch");
+
+        if error < best_error {
+            best_error = error;
+            best = network;
+            plateau = 0;
+        } else {
+            plateau += 1;
+            if plateau >= PLATEAU {
+                break;
+            }
+        }
+    }
+
+    // catch up records appended while training
+    offsets = store::scan(dir, Some(&offsets), |event| stats.observe(&event))?;
+
+    best.save(&dir.join("model.bin"))?;
+    stats.offsets = offsets;
+    stats.save(&dir.join("stats.bin"))?;
+
+    info!(samples = samples.len(), commands = stats.commands.len(), error = best_error, "training done");
+
+    Ok(())
+}
+
+fn shuffle(samples: &mut [(Features, f32)], rng: &mut Rng) {
+    for i in (1..samples.len()).rev() {
+        let j = (rng.next_u64() % (i + 1) as u64) as usize;
+        samples.swap(i, j);
+    }
+}
+
