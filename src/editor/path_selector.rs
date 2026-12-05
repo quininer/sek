@@ -462,6 +462,11 @@ impl List {
         self.len() == 0
     }
 
+    pub fn has_more_below(&self) -> bool {
+        self.cur + 1 < self.queue.len()
+            && self.queue.len() >= self.window.len()
+    }
+
     pub fn get(&self) -> Option<&Entry> {
         self.queue.get(self.cur)
     }

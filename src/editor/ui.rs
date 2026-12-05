@@ -297,8 +297,19 @@ const COMMAND_LINE: ElementImpl = ElementImpl {
 };
 
 const TIPS: ElementImpl = ElementImpl {
-    measure: |shell, _avail| shell.editor.ready
-        .map(|c| layout::Measure::line(c.width().unwrap_or_default() + 2, None)),
+    measure: |shell, _avail| {
+        if let Some(c) = shell.editor.ready {
+            return Some(layout::Measure::line(c.width().unwrap_or_default() + 2, None));
+        }
+
+        if matches!(shell.editor.mode, editor::Mode::Path)
+            && shell.editor.path_selector.current.has_more_below()
+        {
+            return Some(layout::Measure::line(1, None));
+        }
+
+        None
+    },
     render: |shell, layout, current, mut term| {
         if let Some(ready) = shell.editor.ready {
             queue!(term,
@@ -306,6 +317,14 @@ const TIPS: ElementImpl = ElementImpl {
                 style::Print("<"),
                 style::Print(ready),
                 style::Print(">"),
+                style::ResetColor,
+            )?;
+        } else if matches!(shell.editor.mode, editor::Mode::Path)
+            && shell.editor.path_selector.current.has_more_below()
+        {
+            queue!(term,
+                style::SetColors(style::Colors::new(style::Color::Black, style::Color::White)),
+                style::Print("…"),
                 style::ResetColor,
             )?;
         }
