@@ -53,6 +53,7 @@ pub enum Action {
     Completion,
     QueryHistory,
     Reload,
+    Train,
     Execute,
     Quit,
 }
@@ -518,6 +519,10 @@ impl Editor {
                         ":reload" => {
                             self.command.clear();
                             return Ok(Action::Reload);
+                        },
+                        ":train" => {
+                            self.command.clear();
+                            return Ok(Action::Train);
                         },
                         _ => self.command.clear(),
                     }

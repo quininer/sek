@@ -203,7 +203,10 @@ pub async fn start_execute(
     }
 
     let request_id = client.borrow_mut()
-        .send_msg(ipcbuf, ClientMessageData::StartExecute { command })
+        .send_msg(ipcbuf, ClientMessageData::StartExecute {
+            command,
+            accepted: None,
+        })
         .await?;
     Ok(Some(request_id))
 }
@@ -249,6 +252,22 @@ pub async fn request_suggest(
         .send_msg(ipcbuf, ClientMessageData::RequestSuggest {
             command
         })
+        .await
+        .map(Some)
+}
+
+pub async fn request_train(
+    client: Option<&RefCell<Client>>,
+    ipcbuf: &mut Vec<u8>
+)
+    -> anyhow::Result<Option<RequestId>>
+{
+    let Some(client) = client
+        else {
+            return Ok(None)
+        };
+    client.borrow_mut()
+        .send_msg(ipcbuf, ClientMessageData::RequestTrain)
         .await
         .map(Some)
 }

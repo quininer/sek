@@ -584,7 +584,7 @@ fn test_term_flow_writer() {
         let mut expected = Flow::start(0);
         expected.text(text, width);
 
-        assert_eq!(String::from_utf8_lossy(&buf), drawn(text), "{text:?}");
+        assert_eq!(std::str::from_utf8(&buf).unwrap(), drawn(text), "{text:?}");
         assert_eq!(flow, expected, "{text:?}");
     }
 

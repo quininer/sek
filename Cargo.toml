@@ -9,9 +9,7 @@ name = "seksh"
 path = "src/main.rs"
 
 [workspace]
-members = [ "protocol" ]
-exclude = [ "scripts" ]
-# members = [ "protocol", "scripts/fish-as-a-complete-engine", "scripts/atuin-daemon" ]
+members = [ "protocol", "scripts/fish-as-a-complete-engine", "scripts/seksh-neural-daemon" ]
 
 [dependencies]
 sek-protocol = { path = "protocol" }

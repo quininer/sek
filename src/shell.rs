@@ -320,6 +320,16 @@ async fn process_input<T: TermTarget>(
         }
     }    
 
+    if matches!(action, Ok(Action::Train)) {
+        match ipc::request_train(shell.ipc.as_ref(), ipcbuf).await {
+            Ok(_) => return Ok(true),
+            Err(err) => {
+                action = Err(err);
+                shell.ipc = None;
+            }
+        }
+    }
+
     let line = shell.editor.insert.as_str();
     let result = if is_execute {
         shell.parser.parse(line)
