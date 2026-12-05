@@ -5,6 +5,9 @@ pub mod ui;
 pub mod path_selector;
 pub mod complete;
 
+#[cfg(test)]
+mod tests;
+
 use std::path::{ Path, PathBuf };
 use std::cell::RefCell;
 use anyhow::Context;

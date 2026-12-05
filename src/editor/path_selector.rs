@@ -458,9 +458,14 @@ impl List {
     }
 
     pub fn take(&self, space: usize) -> impl Iterator<Item = (bool, &Entry)> {
+        // a wrapped path line leaves the list fewer rows than its window,
+        // scroll the window so the selection stays within the rows drawn
+        let start = cmp::max(self.window.start,
+            self.cur.saturating_sub(space.saturating_sub(1)));
+
         self.queue.iter()
             .enumerate()
-            .skip(self.window.start)
+            .skip(start)
             .map(move |(i, entry)| (i == self.cur, entry))
             .take(self.window.len())
             .take(space)
