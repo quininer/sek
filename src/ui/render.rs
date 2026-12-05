@@ -254,6 +254,26 @@ where
     }
 }
 
+/// Strips hidden and control characters, without cutting or filling
+pub struct Visible<T>(pub T);
+
+impl<T> fmt::Display for Visible<T>
+where
+    T: Clone + Iterator<Item = char>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use std::fmt::Write;
+
+        for c in self.0.clone() {
+            if let Some(c) = visible(c) {
+                f.write_char(c)?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
 pub fn visible(c: char) -> Option<char> {
     fn is_hidden(c: char) -> bool {
         matches!(c as u32,

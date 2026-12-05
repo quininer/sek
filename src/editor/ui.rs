@@ -6,7 +6,7 @@ use crate::util::RefWriter;
 use crate::util::arena::Id;
 use crate::shell::Shell;
 use crate::editor::flow::{ Flow, flow };
-use crate::ui::render::{ ElementImpl, Fill, LimitAndFill, TermFlowWriter, visible, visible_width, prompt_fit };
+use crate::ui::render::{ ElementImpl, Fill, LimitAndFill, TermFlowWriter, Visible, visible, visible_width, prompt_fit };
 
 pub struct Editor {
     pub layout: layout::Tree,
@@ -315,15 +315,26 @@ const TIPS: ElementImpl = ElementImpl {
     }
 };
 
+// a path only ends in a separator when it is a root, which has no parent
+fn path_separator(shell: &Shell) -> &'static str {
+    if shell.editor.path_selector.path().parent().is_some() {
+        "/"
+    } else {
+        ""
+    }
+}
+
 const PATH_LINE: ElementImpl = ElementImpl {
     measure: |shell, avail| {
         matches!(shell.editor.mode, editor::Mode::Path)
             .then(|| {
-                let flow = flow(
-                    shell.editor.path_selector.path().to_string_lossy().as_ref(),
-                    0,
-                    avail.0
-                );
+                let path = shell.editor.path_selector.path().to_string_lossy();
+                let mut flow = flow(&path, 0, avail.0);
+                if let Some(name) = shell.editor.path_selector.selected_name() {
+                    let name = name.to_string_lossy();
+                    flow.text(path_separator(shell), avail.0);
+                    flow.text(&name, avail.0);
+                }
                 layout::Measure::flowed(flow.rows, None)
             })
     },
@@ -331,11 +342,24 @@ const PATH_LINE: ElementImpl = ElementImpl {
         let path = shell.editor.path_selector.path();
 
         let mut term = TermFlowWriter::new(&mut term, 0, layout.size.0);
-        queue!(term, style::Print(LimitAndFill(
-            path.to_string_lossy().chars().filter_map(visible),
-            None,
-            usize::MAX
+        queue!(term, style::Print(Visible(
+            path.to_string_lossy().chars()
         )))?;
+
+        if let Some(name) = shell.editor.path_selector.selected_name() {
+            let name = name.to_string_lossy();
+
+            queue!(term, style::Print(path_separator(shell)))?;
+
+            let config = shell.config.borrow();
+            let color = config.theme.suggest.color().unwrap_or(style::Color::DarkGrey);
+            queue!(term,
+                style::SetForegroundColor(color),
+                style::Print(Visible(name.chars())),
+                style::ResetColor,
+            )?;
+        }
+
         term.break_pending()?;
 
         let (row, col) = term.flow.point();

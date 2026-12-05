@@ -126,6 +126,11 @@ impl PathSelector {
         self.current.queue.get(self.current.cur).map(|entry| entry.path())
     }
 
+    pub fn selected_name(&self) -> Option<Cow<'_, OsStr>> {
+        self.current.queue.get(self.current.cur)
+            .map(|entry| entry.name())
+    }
+
     pub fn clear(&mut self) {
         self.path.clear();
         self.filter = Filter::default();
