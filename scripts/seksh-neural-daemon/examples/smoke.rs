@@ -13,12 +13,15 @@ fn main() -> anyhow::Result<()> {
 
     let socket = target.join("smoke.ipc");
     let data = target.join("smoke-data");
+    let cache = target.join("smoke-cache");
     let run = target.join("smoke-runtime");
 
     let _ = std::fs::remove_file(&socket);
     let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&cache);
     let _ = std::fs::remove_dir_all(&run);
     std::fs::create_dir_all(&data)?;
+    std::fs::create_dir_all(&cache)?;
     std::fs::create_dir_all(&run)?;
 
     let daemon_bin = std::env::current_exe()?.parent().unwrap()
@@ -26,6 +29,7 @@ fn main() -> anyhow::Result<()> {
     let mut daemon = Command::new(daemon_bin)
         .env(SOCKET_ENV, &socket)
         .env("XDG_DATA_HOME", &data)
+        .env("XDG_CACHE_HOME", &cache)
         .env("XDG_RUNTIME_DIR", &run)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -143,12 +147,14 @@ fn main() -> anyhow::Result<()> {
     daemon.kill()?;
     daemon.wait()?;
 
-    let history = data.join("sek").join("history");
-    println!("history dir: {}", history.display());
-    for entry in std::fs::read_dir(&history).into_iter().flatten().flatten() {
-        let path = entry.path();
-        println!("{}: size={}", path.file_name().unwrap().to_string_lossy(),
-            path.metadata().map(|m| m.len()).unwrap_or(0));
+    for (label, dir) in [("history", data.join("sek").join("history")),
+        ("cache", cache.join("sek").join("history"))] {
+        println!("{label} dir: {}", dir.display());
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            println!("  {}: size={}", path.file_name().unwrap().to_string_lossy(),
+                path.metadata().map(|m| m.len()).unwrap_or(0));
+        }
     }
 
     Ok(())

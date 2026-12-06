@@ -10,11 +10,11 @@ const LR: f32 = 3e-3;
 const MAX_EPOCHS: usize = 200;
 const PLATEAU: usize = 10;
 
-// Scan the full log history, build stats and learning-to-rank samples,
-// train the network and persist model, stats and scan offsets.
-// `extra` events (sorted by time, e.g. from an import) are merged in
-// chronologically; the log itself is not touched.
-pub fn train(dir: &Path, extra: Vec<Event>) -> anyhow::Result<Option<(Network, Stats)>> {
+// Scan the full log history in `log_dir`, build stats and learning-to-rank
+// samples, train the network and persist model, stats and scan offsets to
+// `cache_dir` (rebuildable cache, not log data). `extra` events (sorted by
+// time, e.g. from an import) are merged in chronologically; the log is untouched.
+pub fn train(log_dir: &Path, cache_dir: &Path, extra: Vec<Event>) -> anyhow::Result<Option<(Network, Stats)>> {
     // fixed seed so the same history always yields the same model
     let mut rng = Rng::new(0x42);
 
@@ -24,7 +24,7 @@ pub fn train(dir: &Path, extra: Vec<Event>) -> anyhow::Result<Option<(Network, S
     // training sees the same feature scales as inference.
     let mut events: Vec<Event> = Vec::new();
     let mut pending = extra.into_iter().peekable();
-    let offsets = store::scan(dir, None, |event| {
+    let offsets = store::scan(log_dir, None, |event| {
         while let Some(front) = pending.peek() {
             if front.time > event.time {
                 break;
@@ -132,9 +132,9 @@ pub fn train(dir: &Path, extra: Vec<Event>) -> anyhow::Result<Option<(Network, S
         stats.prune(ended);
     }
 
-    best.save(&dir.join("model.bin"))?;
+    best.save(&cache_dir.join("model.bin"))?;
     stats.offsets = offsets;
-    stats.save(&dir.join("stats.bin"))?;
+    stats.save(&cache_dir.join("stats.bin"))?;
 
     info!(samples = samples.len(), commands = stats.commands.len(), error = best_error, "training done");
 

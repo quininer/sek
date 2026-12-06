@@ -70,13 +70,13 @@ pub struct Stats {
 
 impl Stats {
     // Load the cached stats and catch up on records appended since the last build
-    pub fn open(dir: &Path) -> anyhow::Result<Self> {
-        let Ok(mut stats) = Self::load(&dir.join("stats.bin")) else {
+    pub fn open(cache_dir: &Path, log_dir: &Path) -> anyhow::Result<Self> {
+        let Ok(mut stats) = Self::load(&cache_dir.join("stats.bin")) else {
             return Ok(Self::default());
         };
 
         let resume = stats.offsets.clone();
-        let offsets = store::scan(dir, Some(&resume), |event| stats.observe(&event))?;
+        let offsets = store::scan(log_dir, Some(&resume), |event| stats.observe(&event))?;
         stats.offsets = offsets;
 
         Ok(stats)

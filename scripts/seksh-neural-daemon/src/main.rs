@@ -99,6 +99,8 @@ fn import(projdir: &ProjectDirs, file: &Path) -> anyhow::Result<()> {
 
     let history_dir = projdir.data_local_dir().join("history");
     fs::create_dir_all(&history_dir)?;
+    let cache_dir = projdir.cache_dir().join("history");
+    fs::create_dir_all(&cache_dir)?;
 
     let count = entries.len();
     entries.sort_by_key(|entry| entry.time);
@@ -114,13 +116,14 @@ fn import(projdir: &ProjectDirs, file: &Path) -> anyhow::Result<()> {
         .collect();
 
     info!(count, "importing entries");
-    trainer::train(&history_dir, events)?;
+    trainer::train(&history_dir, &cache_dir, events)?;
 
     Ok(())
 }
 
 struct State {
     history_dir: PathBuf,
+    cache_dir: PathBuf,
     store: HistoryStore,
     queue: HistoryQueue,
     index: Stats,
@@ -131,10 +134,12 @@ async fn daemon(projdir: &ProjectDirs, path: &Path) -> anyhow::Result<()> {
     info!(?path, "listen neural daemon");
 
     let history_dir = projdir.data_local_dir().join("history");
+    let cache_dir = projdir.cache_dir().join("history");
+    fs::create_dir_all(&cache_dir)?;
     let store = HistoryStore::open(history_dir.clone())?;
 
-    let index = Stats::open(&history_dir)?;
-    let model = Network::load(&history_dir.join("model.bin")).ok();
+    let index = Stats::open(&cache_dir, &history_dir)?;
+    let model = Network::load(&cache_dir.join("model.bin")).ok();
 
     let capacity = env::var(QUEUE_CAPACITY_ENV).ok()
         .and_then(|value| value.parse().ok())
@@ -142,6 +147,7 @@ async fn daemon(projdir: &ProjectDirs, path: &Path) -> anyhow::Result<()> {
 
     let state = Arc::new(RwLock::new(State {
         history_dir,
+        cache_dir,
         store,
         queue: HistoryQueue::new(capacity),
         index,
@@ -430,9 +436,12 @@ async fn handle(
 
                 let state = state.clone();
                 tokio::spawn(async move {
-                    let history_dir = state.read().await.history_dir.clone();
+                    let (history_dir, cache_dir) = {
+                        let state = state.read().await;
+                        (state.history_dir.clone(), state.cache_dir.clone())
+                    };
 
-                    match tokio::task::spawn_blocking(move || trainer::train(&history_dir, Vec::new())).await {
+                    match tokio::task::spawn_blocking(move || trainer::train(&history_dir, &cache_dir, Vec::new())).await {
                         Ok(Ok(Some((model, index)))) => {
                             let mut state = state.write().await;
                             state.model = Some(model);
@@ -456,13 +465,13 @@ async fn handle(
         if now - last > SAVE_INTERVAL_SECONDS
             && last_save.compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire).is_ok()
         {
-            let (mut index, history_dir, (year, len)) = {
+            let (mut index, cache_dir, (year, len)) = {
                 let state = state.read().await;
-                (state.index.clone(), state.history_dir.clone(), state.store.position())
+                (state.index.clone(), state.cache_dir.clone(), state.store.position())
             };
             index.offsets.insert(year, len);
             tokio::task::spawn_blocking(move || {
-                if let Err(err) = index.save(&history_dir.join("stats.bin")) {
+                if let Err(err) = index.save(&cache_dir.join("stats.bin")) {
                     warn!(?err, "daily stats save failed");
                 }
             });
