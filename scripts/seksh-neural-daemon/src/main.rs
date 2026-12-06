@@ -267,7 +267,9 @@ impl Session {
 // Rank candidates: expected score descending, then prefix quality
 // (exact match first, then shorter remainder), then last run descending
 fn recommend<'a>(state: &'a State, session: &Session, command: &'a str, num: usize) -> Vec<&'a str> {
-    let Some(model) = state.model.as_ref().copied() else {
+    let Some(model) = state.model.as_ref().copied()
+        .filter(|_| !command.trim().is_empty())
+    else {
         return state.queue.prefix_matches(command, num);
     };
 
