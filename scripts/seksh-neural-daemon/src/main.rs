@@ -40,11 +40,20 @@ struct Options {
     /// import external command history from a JSON file and retrain
     #[argh(option)]
     import: Option<PathBuf>,
+
+    /// print version and git commit, then exit
+    #[argh(switch, short = 'V')]
+    version: bool,
 }
 
 fn main() -> anyhow::Result<()> {
     let options: Options = argh::from_env();
     
+    if options.version {
+        println!("{} {} ({})", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"), env!("GIT_COMMIT"));
+        return Ok(());
+    }
+
     tracing_subscriber::fmt::init();
 
     let projdir = ProjectDirs::from("", "", "sek")

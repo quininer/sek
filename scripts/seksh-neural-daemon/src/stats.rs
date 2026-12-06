@@ -5,6 +5,7 @@ use std::path::Path;
 use anyhow::Context;
 use jiff::Timestamp;
 use serde::{ Serialize, Deserialize };
+use tracing::warn;
 
 use crate::nn::Features;
 use crate::store;
@@ -71,8 +72,12 @@ pub struct Stats {
 impl Stats {
     // Load the cached stats and catch up on records appended since the last build
     pub fn open(cache_dir: &Path, log_dir: &Path) -> anyhow::Result<Self> {
-        let Ok(mut stats) = Self::load(&cache_dir.join("stats.bin")) else {
-            return Ok(Self::default());
+        let mut stats = match Self::load(&cache_dir.join("stats.bin")) {
+            Ok(stats) => stats,
+            Err(err) => {
+                warn!(?err, "failed to load stats.bin; starting with empty stats");
+                return Ok(Self::default());
+            }
         };
 
         let resume = stats.offsets.clone();
