@@ -136,9 +136,10 @@ impl Stats {
         entry.count += 1;
         entry.success += (event.code == Some(0)) as u32;
         entry.selected += event.selected as u32;
-        entry.last_run = event.time;
+        // events may arrive out of order (e.g. merged imports), so keep the max
+        entry.last_run = entry.last_run.max(event.time);
         if event.code.is_some_and(|code| code != 0) {
-            entry.last_failure = Some(event.time);
+            entry.last_failure = Some(entry.last_failure.map_or(event.time, |time| time.max(event.time)));
         }
 
         let idx = match entry.dirs.binary_search_by(|d| d.cwd.cmp(&event.cwd)) {
@@ -248,7 +249,11 @@ impl Stats {
             _ => 1.0,
         };
 
-        let age = ((ctx.now - stats.last_run).as_millis_f64() as f32 / span).clamp(0.0, 1.0);
+        // age is measured against the newest record (mcfly's when_run_max), not wall
+        // clock, so the latest command is always 0 and the feature stays in [0, 1]
+        // even when the log lags behind now
+        let reference = self.ended.unwrap_or(ctx.now);
+        let age = ((reference - stats.last_run).as_millis_f64() as f32 / span).clamp(0.0, 1.0);
         let exit = stats.success as f32 / stats.count.max(1) as f32;
         let recent_failure = if stats.last_failure.is_some_and(|failed|
             (ctx.now - failed).as_millis_f64().abs() < RECENT_FAILURE_WINDOW as f64 * 1000.0,

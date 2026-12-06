@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use tracing::info;
 
@@ -6,8 +7,8 @@ use crate::stats::{ Event, QueryContext, Stats, RECENT_LIMIT };
 use crate::store;
 
 const LR: f32 = 3e-3;
-const MAX_EPOCHS: usize = 30;
-const PLATEAU: usize = 3;
+const MAX_EPOCHS: usize = 200;
+const PLATEAU: usize = 10;
 
 // Scan the full log history, build stats and learning-to-rank samples,
 // train the network and persist model, stats and scan offsets.
@@ -17,7 +18,42 @@ pub fn train(dir: &Path, extra: Vec<Event>) -> anyhow::Result<Option<(Network, S
     // fixed seed so the same history always yields the same model
     let mut rng = Rng::new(0x42);
 
+    // Merge log and imported events into one chronological list. Features need the
+    // per-command state as of each event, but the normalizers (max length, occurrences,
+    // selected counts and the time range) must be the final whole-history values so
+    // training sees the same feature scales as inference.
+    let mut events: Vec<Event> = Vec::new();
+    let mut pending = extra.into_iter().peekable();
+    let offsets = store::scan(dir, None, |event| {
+        while let Some(front) = pending.peek() {
+            if front.time > event.time {
+                break;
+            }
+            events.push(pending.next().unwrap());
+        }
+        events.push(event);
+    })?;
+    events.extend(pending);
+
+    let mut counts: HashMap<&str, u32> = HashMap::new();
+    let mut selected: HashMap<&str, u32> = HashMap::new();
+    let mut max_length = 0;
+    for event in &events {
+        let command = &*event.command;
+        *counts.entry(command).or_insert(0) += 1;
+        if event.selected {
+            *selected.entry(command).or_insert(0) += 1;
+        }
+        max_length = max_length.max(event.command.chars().count());
+    }
+
     let mut stats = Stats::default();
+    stats.max_length = max_length;
+    stats.max_occurrences = counts.values().copied().max().unwrap_or(0);
+    stats.max_selected = selected.values().copied().max().unwrap_or(0);
+    stats.started = events.iter().map(|event| event.time).min();
+    stats.ended = events.iter().map(|event| event.time).max();
+
     let mut samples: Vec<(Features, f32)> = Vec::new();
     let mut pool: Vec<String> = Vec::new();
     // newest-first and deduplicated, mirroring the daemon's LRU queue
@@ -53,18 +89,7 @@ pub fn train(dir: &Path, extra: Vec<Event>) -> anyhow::Result<Option<(Network, S
         recent.truncate(RECENT_LIMIT);
     };
 
-    let mut pending = extra.into_iter().peekable();
-    let offsets = store::scan(dir, None, |event| {
-        while let Some(front) = pending.peek() {
-            if front.time > event.time {
-                break;
-            }
-            let event = pending.next().unwrap();
-            process(event);
-        }
-        process(event);
-    })?;
-    for event in pending {
+    for event in events {
         process(event);
     }
 
