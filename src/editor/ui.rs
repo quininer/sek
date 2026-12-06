@@ -181,7 +181,11 @@ const RPROMPT: ElementImpl = ElementImpl {
 const INSERT_LINE: ElementImpl = ElementImpl {
     measure: |shell, avail| {
         let (s0, s1) = shell.editor.insert.split(shell.editor.insert.point());
-        let suggest = shell.editor.suggestion.as_str(&shell.editor.insert);
+        // the selector already shows what is being completed
+        let suggest = match shell.editor.mode {
+            editor::Mode::Path | editor::Mode::Complete => "",
+            _ => shell.editor.suggestion.as_str(&shell.editor.insert),
+        };
 
         let mut flow = Flow::start(0);
         flow.text(s0, avail.0);
@@ -207,7 +211,10 @@ const INSERT_LINE: ElementImpl = ElementImpl {
             )?;
         }
 
-        let suggest = shell.editor.suggestion.as_str(&shell.editor.insert);
+        let suggest = match shell.editor.mode {
+            editor::Mode::Path | editor::Mode::Complete => "",
+            _ => shell.editor.suggestion.as_str(&shell.editor.insert),
+        };
         if !suggest.is_empty() {
             let config = shell.config.borrow();
             let color = config.theme.suggest.color().unwrap_or(style::Color::DarkGrey);
