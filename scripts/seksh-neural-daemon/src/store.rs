@@ -155,10 +155,13 @@ pub fn scan(
         let path = dir.join(format!("{year}.log"));
         let mut file = fs::File::open(&path)?;
         let len = file.metadata()?.len();
-        let resume_at = resume
-            .and_then(|offsets| offsets.get(&year).copied())
-            .unwrap_or(0)
-            .min(len);
+        // A recorded offset beyond the file length means the file was truncated
+        // or replaced since the last scan; rescan it from the start.
+        let resume_at = match resume.and_then(|offsets| offsets.get(&year).copied()) {
+            Some(offset) if offset > len => 0,
+            Some(offset) => offset,
+            None => 0,
+        };
         file.seek(SeekFrom::Start(resume_at))?;
 
         let mut starts: HashMap<u64, StartRecord> = HashMap::new();

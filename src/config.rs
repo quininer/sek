@@ -282,7 +282,9 @@ pub fn reload(
 
     *config = load(&mut env, &config.path)?;
 
-    let _ = fs::remove_dir_all(env.projdir.cache_dir());
+    // only the exe set needs rebuilding; keep other caches (e.g. the
+    // neural daemon's model and stats)
+    let _ = fs::remove_file(env.projdir.cache_dir().join("exeset.fst"));
     *cache = cache::load(&config, &env)?;
 
     Ok(())

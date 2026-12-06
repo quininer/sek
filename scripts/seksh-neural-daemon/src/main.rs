@@ -125,7 +125,7 @@ fn import(projdir: &ProjectDirs, file: &Path) -> anyhow::Result<()> {
         .collect();
 
     info!(count, "importing entries");
-    trainer::train(&history_dir, &cache_dir, events)?;
+    trainer::rebuild(&history_dir, &cache_dir, events)?;
 
     Ok(())
 }

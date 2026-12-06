@@ -116,6 +116,12 @@ impl Stats {
     }
 
     pub fn observe(&mut self, event: &Event) {
+        // argless commands have nothing to suggest, and their raw frequency
+        // (a bare `ls` may run thousands of times) would dominate the
+        // occurrence normalizer
+        if !has_args(&event.command) {
+            return;
+        }
         let command = &*event.command;
         let found = self.order.binary_search_by(|&id| self.text(id).cmp(command));
         let id = match found {
@@ -186,6 +192,12 @@ impl Stats {
             return;
         }
 
+        self.retain_commands(|_, stats| !abandoned(stats));
+    }
+
+    // Remove the commands the predicate rejects, rebuilding the arena, the
+    // search index and the normalizers.
+    pub(crate) fn retain_commands(&mut self, mut keep: impl FnMut(&str, &CommandStats) -> bool) {
         let old_arena = std::mem::take(&mut self.arena);
         let old_ends = std::mem::take(&mut self.ends);
         let old_commands = std::mem::take(&mut self.commands);
@@ -194,11 +206,12 @@ impl Stats {
         let mut ends = Vec::new();
         let mut commands = Vec::new();
         for (old, stats) in old_commands.into_iter().enumerate() {
-            if abandoned(&stats) {
+            let start = if old == 0 { 0 } else { old_ends[old - 1] as usize };
+            let text = &old_arena[start..old_ends[old] as usize];
+            if !keep(text, &stats) {
                 continue;
             }
-            let start = if old == 0 { 0 } else { old_ends[old - 1] as usize };
-            arena.push_str(&old_arena[start..old_ends[old] as usize]);
+            arena.push_str(text);
             ends.push(arena.len() as u32);
             commands.push(stats);
         }
@@ -294,4 +307,9 @@ impl Stats {
 
 fn first_word(command: &str) -> &str {
     command.split_whitespace().next().unwrap_or(command)
+}
+
+// A command without arguments has no suggestion value.
+pub(crate) fn has_args(command: &str) -> bool {
+    command.split_whitespace().count() > 1
 }
