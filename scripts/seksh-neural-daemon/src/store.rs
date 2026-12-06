@@ -49,6 +49,7 @@ pub struct HistoryStore {
     year: i16,
     file: fs::File,
     checkpoint: fs::File,
+    // current length of the log file; the daemon is the only writer
     len: u64,
     last_time: Option<Timestamp>,
 }
@@ -60,11 +61,13 @@ impl HistoryStore {
 
         let tz = TimeZone::UTC;
         let year = Timestamp::now().to_zoned_datetime(tz.clone()).date().year();
-        let (file, checkpoint, len) = Self::open_year(&dir, year)?;
+        let (file, checkpoint) = Self::open_year(&dir, year)?;
+        let len = file.metadata()?.len();
 
         Ok(Self {
             dir, tz, year,
-            file, checkpoint, len,
+            file, checkpoint,
+            len,
             last_time: None,
         })
     }
@@ -74,7 +77,8 @@ impl HistoryStore {
         let day = record.time().to_zoned_datetime(self.tz.clone()).date();
 
         if day.year() != self.year {
-            let (file, checkpoint, len) = Self::open_year(&self.dir, day.year())?;
+            let (file, checkpoint) = Self::open_year(&self.dir, day.year())?;
+            let len = file.metadata()?.len();
             self.file = file;
             self.checkpoint = checkpoint;
             self.len = len;
@@ -82,10 +86,12 @@ impl HistoryStore {
             self.last_time = None;
         }
 
+        let offset = self.len;
+
         // Write a checkpoint before the first record after startup or on a date change
         if self.last_time.map(|time| time.to_zoned_datetime(self.tz.clone()).date()) != Some(day) {
             self.checkpoint
-                .write_all(&self.len.to_le_bytes())
+                .write_all(&offset.to_le_bytes())
                 .context("write checkpoint failed")?;
         }
 
@@ -98,7 +104,6 @@ impl HistoryStore {
         buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         buf.extend_from_slice(&payload);
 
-        let offset = self.len;
         self.file.write_all(&buf).context("write history failed")?;
         self.len += buf.len() as u64;
         self.last_time = Some(record.time());
@@ -106,15 +111,14 @@ impl HistoryStore {
         Ok(offset)
     }
 
-    fn open_year(dir: &Path, year: i16) -> anyhow::Result<(fs::File, fs::File, u64)> {
+    fn open_year(dir: &Path, year: i16) -> anyhow::Result<(fs::File, fs::File)> {
         let log = dir.join(format!("{year}.log"));
         let checkpoint = dir.join(format!("{year}.checkpoint"));
 
         let file = open_append(&log)?;
-        let len = file.metadata()?.len();
         let checkpoint = open_append(&checkpoint)?;
 
-        Ok((file, checkpoint, len))
+        Ok((file, checkpoint))
     }
 }
 

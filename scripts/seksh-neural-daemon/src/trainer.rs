@@ -10,8 +10,10 @@ const MAX_EPOCHS: usize = 30;
 const PLATEAU: usize = 3;
 
 // Scan the full log history, build stats and learning-to-rank samples,
-// train the network and persist model, stats and scan offsets
-pub fn train(dir: &Path) -> anyhow::Result<()> {
+// train the network and persist model, stats and scan offsets.
+// `extra` events (sorted by time, e.g. from an import) are merged in
+// chronologically; the log itself is not touched.
+pub fn train(dir: &Path, extra: Vec<Event>) -> anyhow::Result<Option<(Network, Stats)>> {
     // fixed seed so the same history always yields the same model
     let mut rng = Rng::new(0);
 
@@ -21,7 +23,7 @@ pub fn train(dir: &Path) -> anyhow::Result<()> {
     // newest-first and deduplicated, mirroring the daemon's LRU queue
     let mut recent: Vec<String> = Vec::new();
 
-    let mut offsets = store::scan(dir, None, |event: Event| {
+    let mut process = |event: Event| {
         let recent_commands: Vec<&str> = recent.iter().map(String::as_str).collect();
         let ctx = QueryContext {
             now: event.time,
@@ -49,11 +51,26 @@ pub fn train(dir: &Path) -> anyhow::Result<()> {
         recent.retain(|command| command != &*event.command);
         recent.insert(0, event.command.to_string());
         recent.truncate(RECENT_LIMIT);
+    };
+
+    let mut pending = extra.into_iter().peekable();
+    let mut offsets = store::scan(dir, None, |event| {
+        while let Some(front) = pending.peek() {
+            if front.time > event.time {
+                break;
+            }
+            let event = pending.next().unwrap();
+            process(event);
+        }
+        process(event);
     })?;
+    while let Some(event) = pending.next() {
+        process(event);
+    }
 
     if samples.is_empty() {
         info!("no training samples");
-        return Ok(());
+        return Ok(None);
     }
 
     let mut network = Network::zeros();
@@ -95,7 +112,7 @@ pub fn train(dir: &Path) -> anyhow::Result<()> {
 
     info!(samples = samples.len(), commands = stats.commands.len(), error = best_error, "training done");
 
-    Ok(())
+    Ok(Some((best, stats)))
 }
 
 fn shuffle(samples: &mut [(Features, f32)], rng: &mut Rng) {

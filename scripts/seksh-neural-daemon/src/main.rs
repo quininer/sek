@@ -1,12 +1,14 @@
 use std::{ fs, io, env, cmp, collections::HashMap, sync::{ Arc, Mutex } };
 use std::path::{ Path, PathBuf };
 use anyhow::Context;
+use argh::FromArgs;
 use tokio::runtime;
 use tokio::io::{ AsyncReadExt, AsyncWriteExt };
 use tokio::net::{ UnixListener, UnixStream };
 use tracing::{ info, warn };
 use directories::ProjectDirs;
 use jiff::Timestamp;
+use serde::Deserialize;
 use sek_protocol::{ FILENAME, RequestId, AcceptSource, ClientMessage, ServerMessage, ClientMessageData, ServerMessageData };
 
 use crate::nn::Network;
@@ -25,11 +27,25 @@ const DEFAULT_QUEUE_CAPACITY: usize = 4096;
 const QUEUE_CAPACITY_ENV: &str = "SEK_NEURAL_QUEUE_CAPACITY";
 const CANDIDATE_LIMIT: usize = 4096;
 
+#[derive(FromArgs)]
+/// Neural command history daemon.
+struct Options {
+    /// import external command history from a JSON file and retrain
+    #[argh(option)]
+    import: Option<PathBuf>,
+}
+
 fn main() -> anyhow::Result<()> {
+    let options: Options = argh::from_env();
+    
     tracing_subscriber::fmt::init();
 
     let projdir = ProjectDirs::from("", "", "sek")
         .context("Unable to retrieve project path from system")?;
+
+    if let Some(file) = options.import.as_ref() {
+        return import(&projdir, file);
+    }    
 
     let path = if let Some(path) = env::var_os("SEK_IPC_PATH") {
         path.into()
@@ -52,10 +68,48 @@ fn main() -> anyhow::Result<()> {
 
     let rt = runtime::Builder::new_current_thread()
         .enable_io()
-        .enable_time()
         .build()?;
 
     rt.block_on(daemon(&projdir, &path))
+}
+
+#[derive(Deserialize)]
+struct ImportEntry {
+    time: Timestamp,
+    command: String,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    code: Option<i32>,
+}
+
+// Import external command history into the model and stats; the log is untouched
+fn import(projdir: &ProjectDirs, file: &Path) -> anyhow::Result<()> {
+    let data = fs::read(file)
+        .with_context(|| format!("read {}", file.display()))?;
+    let mut entries: Vec<ImportEntry> = serde_json::from_slice(&data)
+        .with_context(|| format!("parse {}", file.display()))?;
+
+    let history_dir = projdir.data_local_dir().join("history");
+    fs::create_dir_all(&history_dir)?;
+
+    let count = entries.len();
+    entries.sort_by_key(|entry| entry.time);
+
+    let events = entries.into_iter()
+        .map(|entry| Event {
+            time: entry.time,
+            cwd: entry.cwd.unwrap_or_default().into_bytes(),
+            command: entry.command.into(),
+            code: entry.code.unwrap_or(0),
+            selected: false,
+        })
+        .collect();
+
+    info!(count, "importing entries");
+    trainer::train(&history_dir, events)?;
+
+    Ok(())
 }
 
 // Train in the background and swap in the fresh model and stats on success
@@ -65,17 +119,14 @@ fn trigger_train(state: &Arc<State>, history_dir: &Path) {
 
     info!("training triggered");
     tokio::spawn(async move {
-        let train_dir = history_dir.clone();
-        match tokio::task::spawn_blocking(move || trainer::train(&train_dir)).await {
-            Ok(Ok(())) => {
-                let model = Network::load(&history_dir.join("model.bin")).ok();
-                let index = Stats::open(&history_dir).unwrap_or_default();
-
-                *state.model.lock().unwrap() = model;
+        match tokio::task::spawn_blocking(move || trainer::train(&history_dir, Vec::new())).await {
+            Ok(Ok(Some((model, index)))) => {
+                *state.model.lock().unwrap() = Some(model);
                 *state.index.lock().unwrap() = index;
 
                 info!("training done");
             },
+            Ok(Ok(None)) => {},
             Ok(Err(err)) => warn!(?err, "training failed"),
             Err(err) => warn!(?err, "training task panicked"),
         }
@@ -113,44 +164,36 @@ async fn daemon(projdir: &ProjectDirs, path: &Path) -> anyhow::Result<()> {
 
     let listener = UnixListener::bind(path)
         .context("listen failed")?;
-    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
-        .context("listen sighup failed")?;
 
     loop {
-        tokio::select! {
-            accepted = listener.accept() => {
-                let (mut stream, _) = accepted?;
-                let state = state.clone();
-                tokio::spawn(async move {
-                    let mut recvbuf = Vec::new();
-                    let mut sendbuf = Vec::new();
+        let accepted = listener.accept().await?;
+        let (mut stream, _) = accepted;
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut recvbuf = Vec::new();
+            let mut sendbuf = Vec::new();
 
-                    let mut session = match Session::handshake(
-                        &mut stream,
-                        &mut sendbuf,
-                        &mut recvbuf
-                    ).await {
-                        Ok(session) => session,
-                        Err(err) => {
-                            warn!(?err, "handshake failed");
-                            return;
-                        }
-                    };
-                    if let Err(err) = handle(
-                        state,
-                        stream,
-                        &mut session,
-                        &mut sendbuf,
-                        &mut recvbuf,
-                    ).await {
-                        warn!(session_id=%session.session_id, ?err, "session is down");
-                    }
-                });
+            let mut session = match Session::handshake(
+                &mut stream,
+                &mut sendbuf,
+                &mut recvbuf
+            ).await {
+                Ok(session) => session,
+                Err(err) => {
+                    warn!(?err, "handshake failed");
+                    return;
+                }
+            };
+            if let Err(err) = handle(
+                state,
+                stream,
+                &mut session,
+                &mut sendbuf,
+                &mut recvbuf,
+            ).await {
+                warn!(session_id=%session.session_id, ?err, "session is down");
             }
-            _ = sighup.recv() => {
-                trigger_train(&state, &history_dir);
-            }
-        }
+        });
     }
 }
 
