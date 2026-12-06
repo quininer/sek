@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::ops::Bound;
 use std::sync::Arc;
 use std::fs;
 use std::path::Path;
@@ -29,7 +28,8 @@ pub struct QueryContext<'a> {
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]
-pub struct DirStats {
+pub struct DirEntry {
+    pub cwd: Vec<u8>,
     pub count: u32,
     pub selected: u32,
 }
@@ -41,7 +41,10 @@ pub struct CommandStats {
     pub selected: u32,
     pub last_run: Timestamp,
     pub last_failure: Option<Timestamp>,
-    pub dirs: BTreeMap<Vec<u8>, DirStats>,
+    // sorted by cwd; dirs are few (<= MAX_DIRS) and get evicted, so a sorted Vec
+    // beats a BTreeMap on overhead, and the entries can't live in the
+    // append-only command arena because they are removed
+    pub dirs: Vec<DirEntry>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]
@@ -51,7 +54,15 @@ pub struct Stats {
     pub max_length: usize,
     pub max_occurrences: u32,
     pub max_selected: u32,
-    pub commands: BTreeMap<String, CommandStats>,
+    // command texts flattened into one buffer; `ends[i]` is the offset just past
+    // command `i`, whose text is `arena[ends[i-1]..ends[i]]`. The index into
+    // `ends` doubles as the command's id.
+    arena: String,
+    ends: Vec<u32>,
+    // per-command stats, indexed by command id
+    pub commands: Vec<CommandStats>,
+    // command ids sorted by text, for binary-searched lookup and prefix scan
+    order: Vec<u32>,
     // year log file lengths at the last build, for incremental catch-up
     pub offsets: BTreeMap<i32, u64>,
 }
@@ -86,16 +97,40 @@ impl Stats {
             .with_context(|| format!("write {}", path.display()))
     }
 
+    // text of the command with the given id
+    fn text(&self, id: u32) -> &str {
+        let start = if id == 0 { 0 } else { self.ends[id as usize - 1] as usize };
+        &self.arena[start..self.ends[id as usize] as usize]
+    }
+
+    fn lookup(&self, command: &str) -> Option<&CommandStats> {
+        self.order.binary_search_by(|&id| self.text(id).cmp(command))
+            .ok()
+            .map(|pos| &self.commands[self.order[pos] as usize])
+    }
+
     pub fn observe(&mut self, event: &Event) {
-        let entry = self.commands.entry((*event.command).to_string())
-            .or_insert_with(|| CommandStats {
-                count: 0,
-                success: 0,
-                selected: 0,
-                last_run: event.time,
-                last_failure: None,
-                dirs: BTreeMap::new(),
-            });
+        let command = &*event.command;
+        let found = self.order.binary_search_by(|&id| self.text(id).cmp(command));
+        let id = match found {
+            Ok(pos) => self.order[pos],
+            Err(pos) => {
+                let id = self.ends.len() as u32;
+                self.arena.push_str(command);
+                self.ends.push(self.arena.len() as u32);
+                self.commands.push(CommandStats {
+                    count: 0,
+                    success: 0,
+                    selected: 0,
+                    last_run: event.time,
+                    last_failure: None,
+                    dirs: Vec::new(),
+                });
+                self.order.insert(pos, id);
+                id
+            }
+        };
+        let entry = &mut self.commands[id as usize];
 
         entry.count += 1;
         entry.success += (event.code == 0) as u32;
@@ -105,16 +140,22 @@ impl Stats {
             entry.last_failure = Some(event.time);
         }
 
-        let dir = entry.dirs.entry(event.cwd.clone()).or_insert_with(DirStats::default);
-        dir.count += 1;
-        dir.selected += event.selected as u32;
+        let idx = match entry.dirs.binary_search_by(|d| d.cwd.cmp(&event.cwd)) {
+            Ok(i) => i,
+            Err(i) => {
+                entry.dirs.insert(i, DirEntry { cwd: event.cwd.clone(), count: 0, selected: 0 });
+                i
+            }
+        };
+        entry.dirs[idx].count += 1;
+        entry.dirs[idx].selected += event.selected as u32;
 
         if entry.dirs.len() > MAX_DIRS {
-            if let Some(key) = entry.dirs.iter()
-                .min_by_key(|(_, stats)| stats.count)
-                .map(|(key, _)| key.clone())
+            if let Some(i) = entry.dirs.iter().enumerate()
+                .min_by_key(|(_, d)| d.count)
+                .map(|(i, _)| i)
             {
-                entry.dirs.remove(&key);
+                entry.dirs.remove(i);
             }
         }
 
@@ -128,10 +169,11 @@ impl Stats {
     pub fn prefix<'a>(&'a self, prefix: &'a str, limit: usize)
         -> impl Iterator<Item = (&'a str, &'a CommandStats)> + 'a
     {
-        self.commands.range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
-            .take_while(move |(name, _)| name.starts_with(prefix))
+        let start = self.order.partition_point(|&id| self.text(id) < prefix);
+        self.order[start..].iter()
+            .take_while(move |&&id| self.text(id).starts_with(prefix))
             .take(limit)
-            .map(|(name, stats)| (name.as_str(), stats))
+            .map(move |&id| (self.text(id), &self.commands[id as usize]))
     }
 
     // Features of a command as of the given context; unknown commands fall back
@@ -139,7 +181,7 @@ impl Stats {
     pub fn features(&self, command: &str, ctx: &QueryContext<'_>) -> Features {
         let length = (command.chars().count() as f32 / self.max_length.max(1) as f32).min(1.0);
 
-        let Some(stats) = self.commands.get(command) else {
+        let Some(stats) = self.lookup(command) else {
             return Features {
                 age: 1.0,
                 length,
@@ -158,7 +200,9 @@ impl Stats {
             (ctx.now - failed).as_millis_f64().abs() < RECENT_FAILURE_WINDOW as f64 * 1000.0,
         ) { 1.0 } else { 0.0 };
 
-        let dir = stats.dirs.get(ctx.cwd);
+        let dir = stats.dirs.binary_search_by(|d| d.cwd.as_slice().cmp(ctx.cwd))
+            .ok()
+            .map(|i| &stats.dirs[i]);
         let dir_ratio = dir.map(|dir| dir.count as f32 / stats.count.max(1) as f32).unwrap_or(0.0);
         let selected_dir = dir.map(|dir| dir.selected as f32 / (stats.selected + 1) as f32).unwrap_or(0.0);
 
@@ -187,4 +231,3 @@ impl Stats {
 fn first_word(command: &str) -> &str {
     command.split_whitespace().next().unwrap_or(command)
 }
-
