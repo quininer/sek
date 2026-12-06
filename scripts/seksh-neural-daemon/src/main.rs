@@ -27,6 +27,8 @@ mod trainer;
 const DEFAULT_QUEUE_CAPACITY: usize = 4096;
 const QUEUE_CAPACITY_ENV: &str = "SEK_NEURAL_QUEUE_CAPACITY";
 const CANDIDATE_LIMIT: usize = 4096;
+// how strongly recency outweighs the model score when the prefix is empty
+const EMPTY_PREFIX_RECENCY: f32 = 1.5;
 
 #[derive(FromArgs)]
 /// Neural command history daemon.
@@ -254,11 +256,17 @@ fn recommend<'a>(state: &'a State, session: &Session, command: &'a str, num: usi
         recent: &recent,
     };
 
+    let empty = command.is_empty();
     let mut scored: Vec<(f32, usize, Timestamp, &'a str)> = Vec::new();
     for (name, stats) in state.index.prefix(command, CANDIDATE_LIMIT) {
         let features = state.index.features(name, &ctx);
+        let mut score = model.score(&features);
+        if empty {
+            // no prefix signal: lean on recency, the model still supplies context
+            score += EMPTY_PREFIX_RECENCY * features.recency;
+        }
         scored.push((
-            model.score(&features),
+            score,
             name.len() - command.len(),
             stats.last_run,
             name,

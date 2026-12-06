@@ -4,7 +4,7 @@ use anyhow::Context;
 use nalgebra::{ SMatrix, SVector };
 
 const MODEL_VERSION: u32 = 1;
-const FEATURES: usize = 10;
+const FEATURES: usize = 11;
 const HIDDEN: usize = 3;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -19,6 +19,7 @@ pub struct Features {
     pub immediate_overlap: f32,
     pub selected_occurrences: f32,
     pub occurrences: f32,
+    pub recency: f32,
 }
 
 impl Features {
@@ -34,6 +35,7 @@ impl Features {
         vector[7] = self.immediate_overlap;
         vector[8] = self.selected_occurrences;
         vector[9] = self.occurrences;
+        vector[10] = self.recency;
         vector
     }
 }

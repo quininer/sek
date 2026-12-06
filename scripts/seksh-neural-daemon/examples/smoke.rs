@@ -110,6 +110,15 @@ fn main() -> anyhow::Result<()> {
             println!("after train: {commands:?}");
         }
 
+        send(&mut stream, &mut sendbuf, 8, ClientMessageData::RequestHistory {
+            command: "",
+            num: 10,
+        }).await?;
+        let msg = recv(&mut stream, &mut recvbuf).await?;
+        if let ServerMessageData::PushHistory { commands } = msg.data {
+            println!("empty prefix: {commands:?}");
+        }
+
         Ok(())
     })?;
 

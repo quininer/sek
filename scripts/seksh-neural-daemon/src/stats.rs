@@ -179,11 +179,14 @@ impl Stats {
     // to defaults (age 1.0), the length is always computed from the string
     pub fn features(&self, command: &str, ctx: &QueryContext<'_>) -> Features {
         let length = (command.chars().count() as f32 / self.max_length.max(1) as f32).min(1.0);
+        let recency = ctx.recent.iter().position(|&r| r == command)
+            .map_or(0.0, |pos| 1.0 / (1.0 + pos as f32));
 
         let Some(stats) = self.lookup(command) else {
             return Features {
                 age: 1.0,
                 length,
+                recency,
                 ..Default::default()
             };
         };
@@ -222,7 +225,7 @@ impl Stats {
         Features {
             age, length, exit, recent_failure, selected_dir,
             dir: dir_ratio, overlap, immediate_overlap,
-            selected_occurrences, occurrences,
+            selected_occurrences, occurrences, recency,
         }
     }
 }
