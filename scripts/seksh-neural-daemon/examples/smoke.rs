@@ -1,5 +1,5 @@
 use std::{ env, path::Path, process::Command, thread, time::Duration };
-use jiff::Timestamp;
+use jiff::{ Timestamp, SignedDuration };
 use sek_protocol::{ AcceptSource, ClientMessage, ClientMessageData, ServerMessage, ServerMessageData };
 use tokio::io::{ AsyncReadExt, AsyncWriteExt };
 use tokio::net::UnixStream;
@@ -58,6 +58,17 @@ fn main() -> anyhow::Result<()> {
         let msg = recv(&mut stream, &mut recvbuf).await?;
         assert!(matches!(msg.data, ServerMessageData::ServerHello { .. }));
 
+        // a command that failed long ago and was never retried gets pruned
+        let stale = Timestamp::now() - SignedDuration::from_hours(24 * 120);
+        send_at(&mut stream, &mut sendbuf, 2, stale, ClientMessageData::StartExecute {
+            command: "git gone",
+            accepted: None,
+        }).await?;
+        send_at(&mut stream, &mut sendbuf, 3, stale, ClientMessageData::EndExecute {
+            request_id: std::num::NonZeroU64::new(2).unwrap(),
+            code: 1,
+        }).await?;
+
         // execute a few commands
         for (command, code) in [("git status", 0), ("git push", 0), ("ls", 0), ("git status", 1)] {
             send(&mut stream, &mut sendbuf, 2, ClientMessageData::StartExecute {
@@ -78,6 +89,13 @@ fn main() -> anyhow::Result<()> {
         send(&mut stream, &mut sendbuf, 3, ClientMessageData::EndExecute {
             request_id: std::num::NonZeroU64::new(2).unwrap(),
             code: 0,
+        }).await?;
+
+        // started but never finished: kept via the unpaired-Start path, neither
+        // success nor failure, never pruned
+        send(&mut stream, &mut sendbuf, 2, ClientMessageData::StartExecute {
+            command: "git wip",
+            accepted: None,
         }).await?;
 
         send(&mut stream, &mut sendbuf, 4, ClientMessageData::RequestHistory {
@@ -142,9 +160,19 @@ async fn send(
     request_id: u64,
     data: ClientMessageData<'_>,
 ) -> anyhow::Result<()> {
+    send_at(stream, buf, request_id, Timestamp::now(), data).await
+}
+
+async fn send_at(
+    stream: &mut UnixStream,
+    buf: &mut Vec<u8>,
+    request_id: u64,
+    time: Timestamp,
+    data: ClientMessageData<'_>,
+) -> anyhow::Result<()> {
     let msg = ClientMessage {
         request_id: std::num::NonZeroU64::new(request_id).unwrap(),
-        time: Timestamp::now(),
+        time,
         data,
     };
 

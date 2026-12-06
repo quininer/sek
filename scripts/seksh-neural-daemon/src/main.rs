@@ -1,4 +1,4 @@
-use std::{ fs, io, env, cmp, collections::HashMap, sync::Arc };
+use std::{ fs, io, env, cmp, collections::HashMap, sync::Arc, sync::atomic::{ AtomicI64, Ordering } };
 use std::path::{ Path, PathBuf };
 use anyhow::Context;
 use argh::FromArgs;
@@ -29,6 +29,10 @@ const QUEUE_CAPACITY_ENV: &str = "SEK_NEURAL_QUEUE_CAPACITY";
 const CANDIDATE_LIMIT: usize = 4096;
 // how strongly recency outweighs the model score when the prefix is empty
 const EMPTY_PREFIX_RECENCY: f32 = 1.5;
+const STALE_FAILURE_SECONDS: f64 = 3600.0;
+const FAILURE_PENALTY: f32 = 2.0;
+// persist stats at most once per this many seconds of message time
+const SAVE_INTERVAL_SECONDS: i64 = 24 * 60 * 60;
 
 #[derive(FromArgs)]
 /// Neural command history daemon.
@@ -104,7 +108,7 @@ fn import(projdir: &ProjectDirs, file: &Path) -> anyhow::Result<()> {
             time: entry.time,
             cwd: entry.cwd.unwrap_or_default().into_bytes(),
             command: entry.command.into(),
-            code: entry.code.unwrap_or(0),
+            code: entry.code,
             selected: false,
         })
         .collect();
@@ -144,6 +148,8 @@ async fn daemon(projdir: &ProjectDirs, path: &Path) -> anyhow::Result<()> {
         model,
     }));
 
+    let last_save = Arc::new(AtomicI64::new(Timestamp::now().as_second()));
+
     let listener = UnixListener::bind(path)
         .context("listen failed")?;
 
@@ -151,6 +157,7 @@ async fn daemon(projdir: &ProjectDirs, path: &Path) -> anyhow::Result<()> {
         let accepted = listener.accept().await?;
         let (mut stream, _) = accepted;
         let state = state.clone();
+        let last_save = last_save.clone();
         tokio::spawn(async move {
             let mut recvbuf = Vec::new();
             let mut sendbuf = Vec::new();
@@ -168,6 +175,7 @@ async fn daemon(projdir: &ProjectDirs, path: &Path) -> anyhow::Result<()> {
             };
             if let Err(err) = handle(
                 state,
+                last_save,
                 stream,
                 &mut session,
                 &mut sendbuf,
@@ -265,6 +273,12 @@ fn recommend<'a>(state: &'a State, session: &Session, command: &'a str, num: usi
             // no prefix signal: lean on recency, the model still supplies context
             score += EMPTY_PREFIX_RECENCY * features.recency;
         }
+        // an abandoned failure (latest run failed, not retried since) is stale noise
+        if stats.last_failure == Some(stats.last_run)
+            && (ctx.now - stats.last_run).as_millis_f64() > STALE_FAILURE_SECONDS * 1000.0
+        {
+            score -= FAILURE_PENALTY;
+        }
         scored.push((
             score,
             name.len() - command.len(),
@@ -295,6 +309,7 @@ fn order(a: &(f32, usize, Timestamp, &str), b: &(f32, usize, Timestamp, &str))
 
 async fn handle(
     state: Arc<RwLock<State>>,
+    last_save: Arc<AtomicI64>,
     mut stream: UnixStream,
     session: &mut Session,
     sendbuf: &mut Vec<u8>,
@@ -308,6 +323,8 @@ async fn handle(
                 => break,
             Err(err) => return Err(err)
         };
+
+        let now = msg.time.as_second();
 
         match msg.data {
             ClientMessageData::ChangeDir { cwd } => {
@@ -371,7 +388,7 @@ async fn handle(
                         time: msg.time,
                         cwd: cmd.cwd,
                         command: cmd.command,
-                        code,
+                        code: Some(code),
                         selected: cmd.selected.is_some(),
                     });
                 }
@@ -430,6 +447,25 @@ async fn handle(
                 });
             },
             ClientMessageData::ClientHello { .. } => anyhow::bail!("bad message")
+        }
+
+        // Daily save: at most once per 24h of message time. After the match so the
+        // triggering observe is already in the snapshot; the offset is advanced to the
+        // current log length so a restart's catch-up won't re-observe saved records.
+        let last = last_save.load(Ordering::Acquire);
+        if now - last > SAVE_INTERVAL_SECONDS
+            && last_save.compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        {
+            let (mut index, history_dir, (year, len)) = {
+                let state = state.read().await;
+                (state.index.clone(), state.history_dir.clone(), state.store.position())
+            };
+            index.offsets.insert(year, len);
+            tokio::task::spawn_blocking(move || {
+                if let Err(err) = index.save(&history_dir.join("stats.bin")) {
+                    warn!(?err, "daily stats save failed");
+                }
+            });
         }
     }
 

@@ -15,7 +15,7 @@ const PLATEAU: usize = 3;
 // chronologically; the log itself is not touched.
 pub fn train(dir: &Path, extra: Vec<Event>) -> anyhow::Result<Option<(Network, Stats)>> {
     // fixed seed so the same history always yields the same model
-    let mut rng = Rng::new(0);
+    let mut rng = Rng::new(0x42);
 
     let mut stats = Stats::default();
     let mut samples: Vec<(Features, f32)> = Vec::new();
@@ -54,7 +54,7 @@ pub fn train(dir: &Path, extra: Vec<Event>) -> anyhow::Result<Option<(Network, S
     };
 
     let mut pending = extra.into_iter().peekable();
-    let mut offsets = store::scan(dir, None, |event| {
+    let offsets = store::scan(dir, None, |event| {
         while let Some(front) = pending.peek() {
             if front.time > event.time {
                 break;
@@ -103,8 +103,9 @@ pub fn train(dir: &Path, extra: Vec<Event>) -> anyhow::Result<Option<(Network, S
         }
     }
 
-    // catch up records appended while training
-    offsets = store::scan(dir, Some(&offsets), |event| stats.observe(&event))?;
+    if let Some(ended) = stats.ended {
+        stats.prune(ended);
+    }
 
     best.save(&dir.join("model.bin"))?;
     stats.offsets = offsets;

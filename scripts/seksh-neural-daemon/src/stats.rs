@@ -12,12 +12,13 @@ use crate::store;
 const MAX_DIRS: usize = 64;
 pub const RECENT_LIMIT: usize = 3;
 const RECENT_FAILURE_WINDOW: i64 = 120;
+const PRUNE_STALE_SECONDS: f64 = 90.0 * 24.0 * 60.0 * 60.0; // three months
 
 pub struct Event {
     pub time: Timestamp,
     pub cwd: Vec<u8>,
     pub command: Arc<str>,
-    pub code: i32,
+    pub code: Option<i32>,
     pub selected: bool,
 }
 
@@ -27,14 +28,14 @@ pub struct QueryContext<'a> {
     pub recent: &'a [&'a str],
 }
 
-#[derive(Serialize, Deserialize, Debug, Default)]
+#[derive(Serialize, Deserialize, Debug, Default, Clone)]
 pub struct DirEntry {
     pub cwd: Vec<u8>,
     pub count: u32,
     pub selected: u32,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct CommandStats {
     pub count: u32,
     pub success: u32,
@@ -47,7 +48,7 @@ pub struct CommandStats {
     pub dirs: Vec<DirEntry>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Default)]
+#[derive(Serialize, Deserialize, Debug, Default, Clone)]
 pub struct Stats {
     pub started: Option<Timestamp>,
     pub ended: Option<Timestamp>,
@@ -133,10 +134,10 @@ impl Stats {
         let entry = &mut self.commands[id as usize];
 
         entry.count += 1;
-        entry.success += (event.code == 0) as u32;
+        entry.success += (event.code == Some(0)) as u32;
         entry.selected += event.selected as u32;
         entry.last_run = event.time;
-        if event.code != 0 {
+        if event.code.is_some_and(|code| code != 0) {
             entry.last_failure = Some(event.time);
         }
 
@@ -163,6 +164,57 @@ impl Stats {
         self.max_length = self.max_length.max(event.command.chars().count());
         self.max_occurrences = self.max_occurrences.max(entry.count);
         self.max_selected = self.max_selected.max(entry.selected);
+    }
+
+    // Drop stale failures: latest completed run exited non-zero and unseen for
+    // three months. Never-finished runs emit no event, so long-running commands
+    // are untouched. `now` should be the latest event time (deterministic).
+    pub fn prune(&mut self, now: Timestamp) {
+        let stale_ms = PRUNE_STALE_SECONDS * 1000.0;
+        let abandoned = |s: &CommandStats| -> bool {
+            s.last_failure == Some(s.last_run)
+                && (now - s.last_run).as_millis_f64() > stale_ms
+        };
+
+        if !self.commands.iter().any(&abandoned) {
+            return;
+        }
+
+        let old_arena = std::mem::take(&mut self.arena);
+        let old_ends = std::mem::take(&mut self.ends);
+        let old_commands = std::mem::take(&mut self.commands);
+
+        let mut arena = String::new();
+        let mut ends = Vec::new();
+        let mut commands = Vec::new();
+        for (old, stats) in old_commands.into_iter().enumerate() {
+            if abandoned(&stats) {
+                continue;
+            }
+            let start = if old == 0 { 0 } else { old_ends[old - 1] as usize };
+            arena.push_str(&old_arena[start..old_ends[old] as usize]);
+            ends.push(arena.len() as u32);
+            commands.push(stats);
+        }
+
+        let text = |id: u32| -> &str {
+            let start = if id == 0 { 0 } else { ends[id as usize - 1] as usize };
+            &arena[start..ends[id as usize] as usize]
+        };
+
+        let mut order: Vec<u32> = (0..commands.len() as u32).collect();
+        order.sort_by(|&a, &b| text(a).cmp(text(b)));
+        let max_length = order.iter().map(|&id| text(id).chars().count()).max().unwrap_or(0);
+        let max_occurrences = commands.iter().map(|c| c.count).max().unwrap_or(0);
+        let max_selected = commands.iter().map(|c| c.selected).max().unwrap_or(0);
+
+        self.arena = arena;
+        self.ends = ends;
+        self.commands = commands;
+        self.order = order;
+        self.max_length = max_length;
+        self.max_occurrences = max_occurrences;
+        self.max_selected = max_selected;
     }
 
     pub fn prefix<'a>(&'a self, prefix: &'a str, limit: usize)

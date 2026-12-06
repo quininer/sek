@@ -44,13 +44,12 @@ pub struct EndRecord {
 }
 
 pub struct HistoryStore {
-    dir: PathBuf,
     tz: TimeZone,
-    year: i16,
     file: fs::File,
     checkpoint: fs::File,
     // current length of the log file; the daemon is the only writer
     len: u64,
+    year: i32,
     last_time: Option<Timestamp>,
 }
 
@@ -65,26 +64,22 @@ impl HistoryStore {
         let len = file.metadata()?.len();
 
         Ok(Self {
-            dir, tz, year,
+            tz,
             file, checkpoint,
             len,
+            year: year as i32,
             last_time: None,
         })
+    }
+
+    // current log file's (year, length); advances saved offsets on a daily save
+    pub fn position(&self) -> (i32, u64) {
+        (self.year, self.len)
     }
 
     // Append a record and return its offset in the log file
     pub fn append(&mut self, record: &Record) -> anyhow::Result<u64> {
         let day = record.time().to_zoned_datetime(self.tz.clone()).date();
-
-        if day.year() != self.year {
-            let (file, checkpoint) = Self::open_year(&self.dir, day.year())?;
-            let len = file.metadata()?.len();
-            self.file = file;
-            self.checkpoint = checkpoint;
-            self.len = len;
-            self.year = day.year();
-            self.last_time = None;
-        }
 
         let offset = self.len;
 
@@ -130,9 +125,10 @@ fn open_append(path: &Path) -> anyhow::Result<fs::File> {
         .with_context(|| format!("open {} failed", path.display()))
 }
 
-// Scan year logs in chronological order, pairing each End record with its Start record.
-// With `resume`, only records at or after the recorded offsets are processed; Ends whose
-// Start is missing are skipped. Returns the file length of every year file after scanning.
+// Scan year logs in chronological order, pairing each End record with its Start record
+// within the same file: a daemon run writes a single year file, so a command's records
+// never span files. A Start left unpaired never completed and emits an event with no
+// exit code. With `resume`, only records at or after the recorded offsets are processed.
 pub fn scan(
     dir: &Path,
     resume: Option<&BTreeMap<i32, u64>>,
@@ -154,8 +150,6 @@ pub fn scan(
     years.sort_unstable();
 
     let mut offsets = BTreeMap::new();
-    // unpaired Start records of the previous year, for commands spanning a year boundary
-    let mut carry: Option<(i32, HashMap<u64, StartRecord>)> = None;
 
     for year in years {
         let path = dir.join(format!("{year}.log"));
@@ -205,15 +199,12 @@ pub fn scan(
                     starts.insert(pos, start);
                 }
                 Record::End(end) => {
-                    let start = starts.remove(&end.start_offset).or_else(|| {
-                        carry.as_mut()?.1.remove(&end.start_offset)
-                    });
-                    if let Some(start) = start {
+                    if let Some(start) = starts.remove(&end.start_offset) {
                         on_event(Event {
                             time: end.time,
                             cwd: start.cwd.into_vec(),
                             command: start.command.into(),
-                            code: end.code,
+                            code: Some(end.code),
                             selected: start.selected.is_some(),
                         });
                     }
@@ -223,8 +214,20 @@ pub fn scan(
             pos += 4 + len as u64;
         }
 
+        // Starts never matched by an End never completed; emit them with no exit code
+        let mut unmatched: Vec<StartRecord> = starts.into_values().collect();
+        unmatched.sort_by_key(|start| start.time);
+        for start in unmatched {
+            on_event(Event {
+                time: start.time,
+                cwd: start.cwd.into_vec(),
+                command: start.command.into(),
+                code: None,
+                selected: start.selected.is_some(),
+            });
+        }
+
         offsets.insert(year, len);
-        carry = Some((year, starts));
     }
 
     Ok(offsets)
