@@ -80,18 +80,18 @@ impl Network {
     // one per-sample SGD step; returns the loss
     pub fn train_sample(&mut self, features: &Features, target: f32, lr: f32) -> f32 {
         let input = features.vector();
-        let sums = self.w1 * &input + &self.b1;
+        let sums = self.w1 * input + self.b1;
         let hidden = sums.map(|value| value.tanh());
         let output = (self.w2.dot(&hidden) + self.b2).tanh();
 
         let delta_out = (output - target) * (1.0 - output * output);
-        let delta_hidden = (delta_out * &self.w2)
+        let delta_hidden = (delta_out * self.w2)
             .component_mul(&hidden.map(|value| 1.0 - value * value));
 
-        self.w2 -= (lr * delta_out) * &hidden;
+        self.w2 -= (lr * delta_out) * hidden;
         self.b2 -= lr * delta_out;
-        self.w1 -= (lr * &delta_hidden) * input.transpose();
-        self.b1 -= lr * &delta_hidden;
+        self.w1 -= (lr * delta_hidden) * input.transpose();
+        self.b1 -= lr * delta_hidden;
 
         0.5 * (target - output) * (target - output)
     }
@@ -120,8 +120,8 @@ impl Network {
         let version = u32::from_le_bytes(data[..4].try_into().unwrap());
         anyhow::ensure!(version == MODEL_VERSION, "unsupported model version");
 
-        let mut values = data[4..].chunks_exact(4)
-            .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()));
+        let mut values = data[4..].as_chunks::<4>().0.iter()
+            .map(|&chunk| f32::from_le_bytes(chunk));
 
         let mut w1 = SMatrix::<f32, HIDDEN, FEATURES>::zeros();
         for mut row in w1.row_iter_mut() {

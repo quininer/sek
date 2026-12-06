@@ -150,13 +150,12 @@ impl Stats {
         entry.dirs[idx].count += 1;
         entry.dirs[idx].selected += event.selected as u32;
 
-        if entry.dirs.len() > MAX_DIRS {
-            if let Some(i) = entry.dirs.iter().enumerate()
+        if entry.dirs.len() > MAX_DIRS
+            && let Some(i) = entry.dirs.iter().enumerate()
                 .min_by_key(|(_, d)| d.count)
                 .map(|(i, _)| i)
-            {
-                entry.dirs.remove(i);
-            }
+        {
+            entry.dirs.remove(i);
         }
 
         self.started = Some(self.started.map_or(event.time, |time| time.min(event.time)));

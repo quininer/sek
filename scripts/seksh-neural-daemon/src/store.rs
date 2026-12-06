@@ -123,11 +123,11 @@ impl HistoryStore {
 }
 
 fn open_append(path: &Path) -> anyhow::Result<fs::File> {
-    Ok(fs::OpenOptions::new()
+    fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
-        .with_context(|| format!("open {} failed", path.display()))?)
+        .with_context(|| format!("open {} failed", path.display()))
 }
 
 // Scan year logs in chronological order, pairing each End record with its Start record.
@@ -145,10 +145,10 @@ pub fn scan(
         let Some(name) = path.file_stem().and_then(|name| name.to_str()) else {
             continue;
         };
-        if path.extension().is_some_and(|ext| ext == "log") {
-            if let Ok(year) = name.parse() {
-                years.push(year);
-            }
+        if path.extension().is_some_and(|ext| ext == "log")
+            && let Ok(year) = name.parse()
+        {
+            years.push(year);
         }
     }
     years.sort_unstable();

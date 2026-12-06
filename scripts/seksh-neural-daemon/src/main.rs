@@ -1,10 +1,11 @@
-use std::{ fs, io, env, cmp, collections::HashMap, sync::{ Arc, Mutex } };
+use std::{ fs, io, env, cmp, collections::HashMap, sync::Arc };
 use std::path::{ Path, PathBuf };
 use anyhow::Context;
 use argh::FromArgs;
 use tokio::runtime;
 use tokio::io::{ AsyncReadExt, AsyncWriteExt };
 use tokio::net::{ UnixListener, UnixStream };
+use tokio::sync::RwLock;
 use tracing::{ info, warn };
 use directories::ProjectDirs;
 use jiff::Timestamp;
@@ -112,33 +113,12 @@ fn import(projdir: &ProjectDirs, file: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-// Train in the background and swap in the fresh model and stats on success
-fn trigger_train(state: &Arc<State>, history_dir: &Path) {
-    let state = state.clone();
-    let history_dir = history_dir.to_path_buf();
-
-    info!("training triggered");
-    tokio::spawn(async move {
-        match tokio::task::spawn_blocking(move || trainer::train(&history_dir, Vec::new())).await {
-            Ok(Ok(Some((model, index)))) => {
-                *state.model.lock().unwrap() = Some(model);
-                *state.index.lock().unwrap() = index;
-
-                info!("training done");
-            },
-            Ok(Ok(None)) => {},
-            Ok(Err(err)) => warn!(?err, "training failed"),
-            Err(err) => warn!(?err, "training task panicked"),
-        }
-    });
-}
-
 struct State {
     history_dir: PathBuf,
-    store: Mutex<HistoryStore>,
-    queue: Mutex<HistoryQueue>,
-    index: Mutex<Stats>,
-    model: Mutex<Option<Network>>,
+    store: HistoryStore,
+    queue: HistoryQueue,
+    index: Stats,
+    model: Option<Network>,
 }
 
 async fn daemon(projdir: &ProjectDirs, path: &Path) -> anyhow::Result<()> {
@@ -154,13 +134,13 @@ async fn daemon(projdir: &ProjectDirs, path: &Path) -> anyhow::Result<()> {
         .and_then(|value| value.parse().ok())
         .unwrap_or(DEFAULT_QUEUE_CAPACITY);
 
-    let state = Arc::new(State {
-        history_dir: history_dir.clone(),
-        store: Mutex::new(store),
-        queue: Mutex::new(HistoryQueue::new(capacity)),
-        index: Mutex::new(index),
-        model: Mutex::new(model),
-    });
+    let state = Arc::new(RwLock::new(State {
+        history_dir,
+        store,
+        queue: HistoryQueue::new(capacity),
+        index,
+        model,
+    }));
 
     let listener = UnixListener::bind(path)
         .context("listen failed")?;
@@ -261,15 +241,12 @@ impl Session {
 
 // Rank candidates: expected score descending, then prefix quality
 // (exact match first, then shorter remainder), then last run descending
-fn recommend(state: &State, session: &Session, command: &str, num: usize) -> Vec<Arc<str>> {
-    let Some(model) = state.model.lock().unwrap().as_ref().copied() else {
-        return state.queue.lock().unwrap().prefix_matches(command, num);
+fn recommend<'a>(state: &'a State, session: &Session, command: &'a str, num: usize) -> Vec<&'a str> {
+    let Some(model) = state.model.as_ref().copied() else {
+        return state.queue.prefix_matches(command, num);
     };
 
-    let index = state.index.lock().unwrap();
-
-    let recent_commands: Vec<Arc<str>> = state.queue.lock().unwrap()
-        .recent(RECENT_LIMIT);
+    let recent_commands: Vec<Arc<str>> = state.queue.recent(RECENT_LIMIT);
     let recent: Vec<&str> = recent_commands.iter().map(|command| &**command).collect();
     let ctx = QueryContext {
         now: Timestamp::now(),
@@ -277,9 +254,9 @@ fn recommend(state: &State, session: &Session, command: &str, num: usize) -> Vec
         recent: &recent,
     };
 
-    let mut scored: Vec<(f32, usize, Timestamp, &str)> = Vec::new();
-    for (name, stats) in index.prefix(command, CANDIDATE_LIMIT) {
-        let features = index.features(name, &ctx);
+    let mut scored: Vec<(f32, usize, Timestamp, &'a str)> = Vec::new();
+    for (name, stats) in state.index.prefix(command, CANDIDATE_LIMIT) {
+        let features = state.index.features(name, &ctx);
         scored.push((
             model.score(&features),
             name.len() - command.len(),
@@ -297,8 +274,7 @@ fn recommend(state: &State, session: &Session, command: &str, num: usize) -> Vec
     }
     scored.sort_by(order);
 
-    // only the returned page needs owned strings
-    scored.into_iter().map(|(_, _, _, name)| Arc::from(name)).collect()
+    scored.into_iter().map(|(_, _, _, name)| name).collect()
 }
 
 fn order(a: &(f32, usize, Timestamp, &str), b: &(f32, usize, Timestamp, &str))
@@ -310,7 +286,7 @@ fn order(a: &(f32, usize, Timestamp, &str), b: &(f32, usize, Timestamp, &str))
 }
 
 async fn handle(
-    state: Arc<State>,
+    state: Arc<RwLock<State>>,
     mut stream: UnixStream,
     session: &mut Session,
     sendbuf: &mut Vec<u8>,
@@ -345,16 +321,19 @@ async fn handle(
             ClientMessageData::StartExecute { command, accepted } => {
                 let command: Arc<str> = command.into();
 
-                state.queue.lock().unwrap().touch(Arc::clone(&command));
+                let start_offset = {
+                    let mut state = state.write().await;
 
-                let start_offset = state.store.lock().unwrap()
-                    .append(&Record::Start(StartRecord {
+                    state.queue.touch(Arc::clone(&command));
+
+                    state.store.append(&Record::Start(StartRecord {
                         session_id: session.session_id.to_string(),
                         time: msg.time,
                         cwd: session.cwd.clone().into(),
                         command: command.to_string(),
                         selected: accepted,
-                    }))?;
+                    }))?
+                };
 
                 session.running.insert(msg.request_id, Running {
                     time: msg.time,
@@ -371,29 +350,29 @@ async fn handle(
                         .max(0);
                     let duration: u64 = duration.try_into().unwrap_or_default();
 
-                    state.store.lock().unwrap()
-                        .append(&Record::End(EndRecord {
-                            time: msg.time,
-                            code,
-                            duration,
-                            start_offset: cmd.start_offset,
-                        }))?;
+                    let mut state = state.write().await;
 
-                    state.index.lock().unwrap()
-                        .observe(&Event {
-                            time: msg.time,
-                            cwd: cmd.cwd,
-                            command: cmd.command,
-                            code,
-                            selected: cmd.selected.is_some(),
-                        });
+                    state.store.append(&Record::End(EndRecord {
+                        time: msg.time,
+                        code,
+                        duration,
+                        start_offset: cmd.start_offset,
+                    }))?;
+
+                    state.index.observe(&Event {
+                        time: msg.time,
+                        cwd: cmd.cwd,
+                        command: cmd.command,
+                        code,
+                        selected: cmd.selected.is_some(),
+                    });
                 }
             },
             ClientMessageData::RequestSuggest { command } => {
+                let state = state.read().await;
                 let commands = recommend(&state, session, command, 1);
 
-                if let Some(command) = commands.first() {
-                    let command: &str = command;
+                if let Some(command) = commands.first().copied() {
                     send_msg(
                         &mut stream,
                         sendbuf,
@@ -403,6 +382,7 @@ async fn handle(
                 }
             },
             ClientMessageData::RequestHistory { command, num } => {
+                let state = state.read().await;
                 let commands = recommend(&state, session, command, num.into());
 
                 info!(
@@ -412,9 +392,6 @@ async fn handle(
                     "request history"
                 );
 
-                let commands: Vec<&str> = commands.iter()
-                    .map(|command| &**command)
-                    .collect();
                 send_msg(
                     &mut stream,
                     sendbuf,
@@ -424,7 +401,25 @@ async fn handle(
             },
             ClientMessageData::RequestPrompt { .. } => (),
             ClientMessageData::RequestTrain => {
-                trigger_train(&state, &state.history_dir);
+                info!("training triggered");
+
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let history_dir = state.read().await.history_dir.clone();
+
+                    match tokio::task::spawn_blocking(move || trainer::train(&history_dir, Vec::new())).await {
+                        Ok(Ok(Some((model, index)))) => {
+                            let mut state = state.write().await;
+                            state.model = Some(model);
+                            state.index = index;
+
+                            info!("training done");
+                        },
+                        Ok(Ok(None)) => {},
+                        Ok(Err(err)) => warn!(?err, "training failed"),
+                        Err(err) => warn!(?err, "training task panicked"),
+                    }
+                });
             },
             ClientMessageData::ClientHello { .. } => anyhow::bail!("bad message")
         }

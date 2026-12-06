@@ -60,17 +60,17 @@ impl HistoryQueue {
     }
 
     // Return prefix matches ordered newest-first
-    pub fn prefix_matches(&self, prefix: &str, limit: usize) -> Vec<Arc<str>> {
+    pub fn prefix_matches<'a>(&'a self, prefix: &str, limit: usize) -> Vec<&'a str> {
         if limit == 0 {
             return Vec::new();
         }
 
-        let mut matches = Vec::new();
+        let mut matches: Vec<&str> = Vec::new();
         let mut index = self.list.back();
 
         while let Some(id) = index {
             if self.nodes[id].starts_with(prefix) {
-                matches.push(Arc::clone(&self.nodes[id]));
+                matches.push(&self.nodes[id]);
                 if matches.len() == limit {
                     break;
                 }
@@ -79,5 +79,20 @@ impl HistoryQueue {
         }
 
         matches
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn test_empty_prefix_returns_recent_commands() {
+        let mut queue = HistoryQueue::new(8);
+        queue.touch("alpha".into());
+        queue.touch("beta".into());
+        queue.touch("gamma".into());
+
+        assert_eq!(queue.prefix_matches("", 10), vec!["gamma", "beta", "alpha"]);
     }
 }

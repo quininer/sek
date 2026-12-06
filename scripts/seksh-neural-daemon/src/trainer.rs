@@ -64,7 +64,7 @@ pub fn train(dir: &Path, extra: Vec<Event>) -> anyhow::Result<Option<(Network, S
         }
         process(event);
     })?;
-    while let Some(event) = pending.next() {
+    for event in pending {
         process(event);
     }
 
