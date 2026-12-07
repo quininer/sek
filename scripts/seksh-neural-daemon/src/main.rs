@@ -1,4 +1,4 @@
-use std::{ fs, io, env, cmp, collections::HashMap, sync::Arc, sync::atomic::{ AtomicI64, Ordering } };
+use std::{ fs, io, env, cmp, collections::HashMap, sync::Arc, sync::atomic::{ AtomicBool, AtomicI64, Ordering } };
 use std::path::{ Path, PathBuf };
 use anyhow::Context;
 use argh::FromArgs;
@@ -12,13 +12,13 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use sek_protocol::{ FILENAME, RequestId, AcceptSource, ClientMessage, ServerMessage, ClientMessageData, ServerMessageData };
 
-use crate::nn::Network;
+use crate::model::Lr;
 use crate::queue::HistoryQueue;
-use crate::stats::{ Event, QueryContext, Stats, RECENT_LIMIT };
+use crate::stats::{ CommandStats, Event, QueryContext, Stats, similarity, RECENT_LIMIT };
 use crate::store::{ EndRecord, HistoryStore, Record, StartRecord };
 
 mod linkedlist;
-mod nn;
+mod model;
 mod queue;
 mod stats;
 mod store;
@@ -27,10 +27,15 @@ mod trainer;
 const DEFAULT_QUEUE_CAPACITY: usize = 4096;
 const QUEUE_CAPACITY_ENV: &str = "SEK_NEURAL_QUEUE_CAPACITY";
 const CANDIDATE_LIMIT: usize = 4096;
-// how strongly recency outweighs the model score when the prefix is empty
+// how strongly recency outweighs the ranking score when the prefix is empty
 const EMPTY_PREFIX_RECENCY: f32 = 1.5;
 const STALE_FAILURE_SECONDS: f64 = 3600.0;
 const FAILURE_PENALTY: f32 = 2.0;
+// heuristic blend weights: freq + recency + sim + 4 * session transition
+const HEUR_TRANS_WEIGHT: f32 = 4.0;
+const TAU_REC_MS: f64 = 14.0 * 86_400_000.0;
+// reciprocal-rank-fusion constant
+const RRF_K: f32 = 60.0;
 // persist stats at most once per this many seconds of message time
 const SAVE_INTERVAL_SECONDS: i64 = 24 * 60 * 60;
 
@@ -99,6 +104,18 @@ struct ImportEntry {
     code: Option<i32>,
 }
 
+// a rough "is the daemon running" check: its IPC socket file exists
+fn socket_live(projdir: &ProjectDirs) -> bool {
+    let path = if let Some(path) = env::var_os("SEK_IPC_PATH") {
+        path.into()
+    } else {
+        projdir.runtime_dir()
+            .unwrap_or_else(|| projdir.data_local_dir())
+            .join(FILENAME)
+    };
+    path.exists()
+}
+
 // Import external command history into the model and stats; the log is untouched
 fn import(projdir: &ProjectDirs, file: &Path) -> anyhow::Result<()> {
     let data = fs::read(file)
@@ -121,10 +138,16 @@ fn import(projdir: &ProjectDirs, file: &Path) -> anyhow::Result<()> {
             command: entry.command.into(),
             code: entry.code,
             selected: false,
+            session: None,
         })
         .collect();
 
     info!(count, "importing entries");
+    // the import replaces the cache wholesale; a daemon still running from
+    // an earlier session would overwrite it again on its next save or train
+    if socket_live(projdir) {
+        warn!("a daemon appears to be running; stop it before importing or the cache will be overwritten");
+    }
     trainer::rebuild(&history_dir, &cache_dir, events)?;
 
     Ok(())
@@ -136,7 +159,7 @@ struct State {
     store: HistoryStore,
     queue: HistoryQueue,
     index: Stats,
-    model: Option<Network>,
+    model: Option<Lr>,
 }
 
 async fn daemon(projdir: &ProjectDirs, path: &Path) -> anyhow::Result<()> {
@@ -148,7 +171,15 @@ async fn daemon(projdir: &ProjectDirs, path: &Path) -> anyhow::Result<()> {
     let store = HistoryStore::open(history_dir.clone())?;
 
     let index = Stats::open(&cache_dir, &history_dir)?;
-    let model = Network::load(&cache_dir.join("model.bin")).ok();
+    let model = match Lr::load(&cache_dir.join("model.bin")) {
+        Ok(model) => Some(model),
+        // a stale or corrupt model degrades to heuristic-only ranking;
+        // say so, or a version bump looks like a silent regression
+        Err(err) => {
+            warn!(?err, "model load failed; ranking heuristic-only until the next training");
+            None
+        }
+    };
 
     let capacity = env::var(QUEUE_CAPACITY_ENV).ok()
         .and_then(|value| value.parse().ok())
@@ -164,6 +195,7 @@ async fn daemon(projdir: &ProjectDirs, path: &Path) -> anyhow::Result<()> {
     }));
 
     let last_save = Arc::new(AtomicI64::new(Timestamp::now().as_second()));
+    let training = Arc::new(AtomicBool::new(false));
 
     let listener = UnixListener::bind(path)
         .context("listen failed")?;
@@ -173,6 +205,7 @@ async fn daemon(projdir: &ProjectDirs, path: &Path) -> anyhow::Result<()> {
         let (mut stream, _) = accepted;
         let state = state.clone();
         let last_save = last_save.clone();
+        let training = training.clone();
         tokio::spawn(async move {
             let mut recvbuf = Vec::new();
             let mut sendbuf = Vec::new();
@@ -191,6 +224,7 @@ async fn daemon(projdir: &ProjectDirs, path: &Path) -> anyhow::Result<()> {
             if let Err(err) = handle(
                 state,
                 last_save,
+                training,
                 stream,
                 &mut session,
                 &mut sendbuf,
@@ -264,31 +298,81 @@ impl Session {
     }
 }
 
-// Rank candidates: expected score descending, then prefix quality
-// (exact match first, then shorter remainder), then last run descending
-fn recommend<'a>(state: &'a State, session: &Session, command: &'a str, num: usize) -> Vec<&'a str> {
-    let Some(model) = state.model.as_ref().copied()
-        .filter(|_| !command.trim().is_empty())
-    else {
-        return state.queue.prefix_matches(command, num);
-    };
+// heuristic score: log frequency + recency decay + similarity to recent
+// commands + session transition probability (weights tuned on real history).
+// Returns the score and the recency decay, which the empty-prefix bonus
+// reuses; the caller passes the stats the prefix scan already resolved
+fn heur_score(
+    index: &Stats,
+    name: &str,
+    stats: &CommandStats,
+    ctx: &QueryContext<'_>,
+) -> (f32, f32) {
+    let freq = ((1.0 + stats.count as f64).ln()
+        / (1.0 + index.max_occurrences as f64).ln().max(1e-9)) as f32;
+    let dt = (ctx.now - stats.last_run).as_millis().max(0) as f64;
+    let rec = (-dt / TAU_REC_MS).exp() as f32;
+    let sim = similarity(name, ctx);
+    let trans = ctx.recent[..ctx.recent.len().min(RECENT_LIMIT)].iter()
+        .map(|prev| index.trans_ratio(name, prev))
+        .fold(0.0, f32::max);
+    (freq + rec + sim + HEUR_TRANS_WEIGHT * trans, rec)
+}
 
-    let recent_commands: Vec<Arc<str>> = state.queue.recent(RECENT_LIMIT);
-    let recent: Vec<&str> = recent_commands.iter().map(|command| &**command).collect();
+// remainder length for the tie-break: a prefix that matches nothing
+// (whitespace-only input) falls back to the full name length instead of
+// underflowing the subtraction
+fn remainder_len(name: &str, command: &str) -> usize {
+    name.strip_prefix(command).map_or(name.len(), str::len)
+}
+
+// Rank candidates by reciprocal-rank fusion of the heuristic ranking and the
+// model ranking; ties break on prefix quality (exact match first, then shorter
+// remainder), then last run descending
+fn recommend<'a>(state: &'a State, session: &Session, command: &'a str, num: usize) -> Vec<&'a str> {
+    if num == 0 {
+        return Vec::new();
+    }
+    if state.model.is_none() && command.trim().is_empty() && !state.queue.is_empty() {
+        // with no model yet, an empty query shows the session queue's most
+        // recent commands — the freshest session-local signal; the indexed
+        // path below would rank by global statistics alone
+        let matches = state.queue.prefix_matches(command, num);
+        if !matches.is_empty() {
+            return matches;
+        }
+        // the queue holds only argless commands (no suggestion value):
+        // fall through to the index
+    }
+
+    let recent: Vec<&str> = state.queue.recent_with_args(RECENT_LIMIT);
     let ctx = QueryContext {
         now: Timestamp::now(),
         cwd: &session.cwd,
         recent: &recent,
     };
 
-    let empty = command.is_empty();
-    let mut scored: Vec<(f32, usize, Timestamp, &'a str)> = Vec::new();
-    for (name, stats) in state.index.prefix(command, CANDIDATE_LIMIT) {
-        let features = state.index.features(name, &ctx);
-        let mut score = model.score(&features);
+    let empty = command.trim().is_empty();
+    struct Candidate<'a> {
+        name: &'a str,
+        heur: f32,
+        model: f32,
+        last_run: Timestamp,
+        fused: f32,
+    }
+    let mut candidates: Vec<Candidate> = Vec::new();
+    // an empty prefix matches everything: take the candidates by recency,
+    // not the lexicographic prefix-scan order
+    let scanned: Box<dyn Iterator<Item = (&'a str, &'a CommandStats)>> = if empty {
+        Box::new(state.index.most_recent(CANDIDATE_LIMIT))
+    } else {
+        Box::new(state.index.prefix(command, CANDIDATE_LIMIT))
+    };
+    for (name, stats) in scanned {
+        let (mut score, rec) = heur_score(&state.index, name, stats, &ctx);
         if empty {
-            // no prefix signal: lean on recency, the model still supplies context
-            score += EMPTY_PREFIX_RECENCY * features.recency;
+            // no prefix signal: lean on recency
+            score += EMPTY_PREFIX_RECENCY * rec;
         }
         // an abandoned failure (latest run failed, not retried since) is stale noise
         if stats.last_failure == Some(stats.last_run)
@@ -296,37 +380,63 @@ fn recommend<'a>(state: &'a State, session: &Session, command: &'a str, num: usi
         {
             score -= FAILURE_PENALTY;
         }
-        scored.push((
-            score,
-            name.len() - command.len(),
-            stats.last_run,
+        let model_score = state.model.as_ref()
+            .map_or(0.0, |model| model.score(&state.index.features(name, &ctx)));
+        candidates.push(Candidate {
             name,
-        ));
+            heur: score,
+            model: model_score,
+            last_run: stats.last_run,
+            fused: 0.0,
+        });
     }
 
-    if num == 0 {
-        return Vec::new();
+    if candidates.is_empty() {
+        // the index has nothing for this prefix (fresh install, or a cache
+        // being rebuilt); fall back to the session queue
+        return state.queue.prefix_matches(command, num);
     }
-    if num < scored.len() {
-        scored.select_nth_unstable_by(num - 1, order);
-        scored.truncate(num);
+
+    let mut order: Vec<usize> = (0..candidates.len()).collect();
+    // without a model the second ranking would be a degenerate name order
+    // that cancels the heuristic signal, so it is skipped
+    let passes: &[usize] = if state.model.is_some() { &[1, 2] } else { &[1] };
+    for &score_idx in passes {
+        // equal scores consume ranks in the same order the final sort uses,
+        // so RRF monotonicity preserves the documented tie-breaks
+        order.sort_by(|&a, &b| {
+            let (x, y) = (&candidates[a], &candidates[b]);
+            match score_idx {
+                1 => y.heur.partial_cmp(&x.heur),
+                _ => y.model.partial_cmp(&x.model),
+            }.unwrap_or(cmp::Ordering::Equal)
+                .then(remainder_len(x.name, command)
+                    .cmp(&remainder_len(y.name, command)))
+                .then(y.last_run.cmp(&x.last_run))
+                .then(x.name.cmp(y.name))
+        });
+        for (rank, &i) in order.iter().enumerate() {
+            candidates[i].fused += 1.0 / (RRF_K + rank as f32);
+        }
     }
-    scored.sort_by(order);
 
-    scored.into_iter().map(|(_, _, _, name)| name).collect()
-}
+    order.sort_by(|&a, &b| {
+        let (x, y) = (&candidates[a], &candidates[b]);
+        y.fused.partial_cmp(&x.fused).unwrap_or(cmp::Ordering::Equal)
+            .then(remainder_len(x.name, command)
+                .cmp(&remainder_len(y.name, command)))
+            .then(y.last_run.cmp(&x.last_run))
+            .then(x.name.cmp(y.name))
+    });
+    order.truncate(num);
 
-fn order(a: &(f32, usize, Timestamp, &str), b: &(f32, usize, Timestamp, &str))
-    -> cmp::Ordering
-{
-    b.0.partial_cmp(&a.0).unwrap_or(cmp::Ordering::Equal)
-        .then(a.1.cmp(&b.1))
-        .then(b.2.cmp(&a.2))
+    order.into_iter().map(|i| candidates[i].name).collect()
 }
 
 async fn handle(
     state: Arc<RwLock<State>>,
     last_save: Arc<AtomicI64>,
+    training: Arc<AtomicBool>,
     mut stream: UnixStream,
     session: &mut Session,
     sendbuf: &mut Vec<u8>,
@@ -407,54 +517,92 @@ async fn handle(
                         command: cmd.command,
                         code: Some(code),
                         selected: cmd.selected.is_some(),
+                        session: Some(session.session_id.clone()),
                     });
                 }
             },
             ClientMessageData::RequestSuggest { command } => {
-                let state = state.read().await;
-                let commands = recommend(&state, session, command, 1);
-
-                if let Some(command) = commands.first().copied() {
-                    send_msg(
-                        &mut stream,
-                        sendbuf,
-                        Some(msg.request_id),
-                        ServerMessageData::PushSuggest { command }
-                    ).await?;
+                // serialize under the read lock into the connection's reused
+                // buffer: no owned intermediates, and the lock is not held
+                // across the socket write (one stalled client must not wedge
+                // the whole daemon behind tokio lock fairness)
+                let mut pushed = false;
+                {
+                    let state = state.read().await;
+                    if let Some(command) = recommend(&state, session, command, 1).first().copied() {
+                        serialize_msg(sendbuf, Some(msg.request_id),
+                            ServerMessageData::PushSuggest { command })?;
+                        pushed = true;
+                    }
+                }
+                if pushed {
+                    send_buf(&mut stream, sendbuf).await?;
                 }
             },
             ClientMessageData::RequestHistory { command, num } => {
-                let state = state.read().await;
-                let commands = recommend(&state, session, command, num.into());
+                {
+                    let state = state.read().await;
+                    let commands = recommend(&state, session, command, num.into());
 
-                info!(
-                    session=?session.session_id,
-                    request=?msg.request_id,
-                    len=?commands.len(),
-                    "request history"
-                );
+                    info!(
+                        session=?session.session_id,
+                        request=?msg.request_id,
+                        len=commands.len(),
+                        "request history"
+                    );
 
-                send_msg(
-                    &mut stream,
-                    sendbuf,
-                    Some(msg.request_id),
-                    ServerMessageData::PushHistory { commands }
-                ).await?;
+                    serialize_msg(sendbuf, Some(msg.request_id),
+                        ServerMessageData::PushHistory { commands })?;
+                }
+                send_buf(&mut stream, sendbuf).await?;
             },
             ClientMessageData::RequestPrompt { .. } => (),
             ClientMessageData::RequestTrain => {
+                // at most one training at a time: two concurrent runs would
+                // race to swap the model and overwrite stats.bin
+                if training.compare_exchange(false, true,
+                    Ordering::AcqRel, Ordering::Acquire).is_err()
+                {
+                    info!("training already in progress; skipping");
+                } else {
                 info!("training triggered");
 
                 let state = state.clone();
+                let training = training.clone();
                 tokio::spawn(async move {
+                    // reset the flag even if this task panics
+                    struct Guard(Arc<AtomicBool>);
+                    impl Drop for Guard {
+                        fn drop(&mut self) {
+                            self.0.store(false, Ordering::Release);
+                        }
+                    }
+                    let _guard = Guard(training.clone());
+
                     let (history_dir, cache_dir) = {
                         let state = state.read().await;
                         (state.history_dir.clone(), state.cache_dir.clone())
                     };
 
                     match tokio::task::spawn_blocking(move || trainer::train(&history_dir, &cache_dir, Vec::new())).await {
-                        Ok(Ok(Some((model, index)))) => {
+                        Ok(Ok(Some((model, mut index)))) => {
                             let mut state = state.write().await;
+
+                            // catch up records appended while the trainer
+                            // ran: the trained table is a snapshot, and the
+                            // observations made in the meantime live in the
+                            // index being replaced
+                            let resume = index.offsets.clone();
+                            match store::scan(&state.history_dir, Some(&resume),
+                                |event| index.observe(&event))
+                            {
+                                Ok(offsets) => {
+                                    index.offsets = offsets;
+                                    index.recompute_total_events();
+                                },
+                                Err(err) => warn!(?err, "training catch-up scan failed"),
+                            }
+
                             state.model = Some(model);
                             state.index = index;
 
@@ -465,6 +613,7 @@ async fn handle(
                         Err(err) => warn!(?err, "training task panicked"),
                     }
                 });
+                }
             },
             ClientMessageData::ClientHello { .. } => anyhow::bail!("bad message")
         }
@@ -504,6 +653,33 @@ async fn recv_msg<'a>(stream: &mut UnixStream, buf: &'a mut Vec<u8>)
     Ok(cbor4ii::serde::from_slice(buf)?)
 }
 
+// Serialize into the connection's reused buffer. The caller writes it with
+// send_buf once the borrow behind `data` is done, so the read lock never
+// spans the socket write.
+fn serialize_msg(
+    buf: &mut Vec<u8>,
+    request_id: Option<RequestId>,
+    data: ServerMessageData<'_>
+) -> anyhow::Result<()> {
+    let msg = ServerMessage {
+        request_id, data,
+        time: jiff::Timestamp::now(),
+    };
+
+    buf.clear();
+    cbor4ii::serde::to_writer(&mut *buf, &msg)?;
+
+    Ok(())
+}
+
+async fn send_buf(stream: &mut UnixStream, buf: &mut [u8]) -> anyhow::Result<()> {
+    let len: u32 = buf.len().try_into().unwrap();
+    stream.write_all(&len.to_le_bytes()).await?;
+    stream.write_all(buf).await?;
+
+    Ok(())
+}
+
 async fn send_msg(
     stream: &mut UnixStream,
     buf: &mut Vec<u8>,
@@ -512,18 +688,6 @@ async fn send_msg(
 )
     -> anyhow::Result<()>
 {
-    let msg = ServerMessage {
-        request_id, data,
-        time: jiff::Timestamp::now(),
-    };
-
-    buf.clear();
-    cbor4ii::serde::to_writer(&mut *buf, &msg)?;
-    drop(msg);
-
-    let len: u32 = buf.len().try_into().unwrap();
-    stream.write_all(&len.to_le_bytes()).await?;
-    stream.write_all(buf).await?;
-
-    Ok(())
+    serialize_msg(buf, request_id, data)?;
+    send_buf(stream, buf).await
 }

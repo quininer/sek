@@ -1,11 +1,11 @@
-use std::{ fs, io, path::{ Path, PathBuf } };
+use std::{ fs, io, path::{ Path, PathBuf }, sync::Arc };
 use std::collections::{ BTreeMap, HashMap };
 use std::io::{ Read, Seek, SeekFrom, Write };
 use anyhow::Context;
 use jiff::{ Timestamp, tz::TimeZone };
 use serde::{ Serialize, Deserialize };
 use serde_bytes::ByteBuf;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use sek_protocol::AcceptSource;
 use crate::stats::Event;
@@ -49,6 +49,10 @@ pub struct HistoryStore {
     checkpoint: fs::File,
     // current length of the log file; the daemon is the only writer
     len: u64,
+    // the year file is fixed at open time on purpose: a command's Start and
+    // End records never span files, which is what makes scan's offset
+    // pairing sound. If rollover is ever implemented, scan must carry
+    // unpaired Starts across year boundaries.
     year: i32,
     last_time: Option<Timestamp>,
 }
@@ -125,10 +129,22 @@ fn open_append(path: &Path) -> anyhow::Result<fs::File> {
         .with_context(|| format!("open {} failed", path.display()))
 }
 
+// a record larger than this is a corrupted length prefix: the stream is
+// desynchronized and the rest of the file cannot be trusted
+const MAX_RECORD: usize = 64 * 1024 * 1024;
+
 // Scan year logs in chronological order, pairing each End record with its Start record
 // within the same file: a daemon run writes a single year file, so a command's records
-// never span files. A Start left unpaired never completed and emits an event with no
-// exit code. With `resume`, only records at or after the recorded offsets are processed.
+// never span files — except across a year boundary, where the End lands in the new
+// file and the Start in the old one; such an End stays unmatched and is dropped.
+// A Start left unpaired at EOF never completed: a full scan counts it as an orphan
+// with no exit code; an incremental scan runs while the daemon is live, where the
+// command is most likely still running and its live EndExecute observes the
+// completion, so emitting here as well would double-count it.
+// Corrupted or partially written records are skipped so a damaged file cannot
+// freeze the scan. With `resume`, only records at or after the recorded offsets
+// are processed, and the returned offset is the position actually consumed, so
+// records appended during the scan are never observed twice.
 pub fn scan(
     dir: &Path,
     resume: Option<&BTreeMap<i32, u64>>,
@@ -158,7 +174,14 @@ pub fn scan(
         // A recorded offset beyond the file length means the file was truncated
         // or replaced since the last scan; rescan it from the start.
         let resume_at = match resume.and_then(|offsets| offsets.get(&year).copied()) {
-            Some(offset) if offset > len => 0,
+            Some(offset) if offset > len => {
+                // the file was truncated or replaced externally; rescan from
+                // the start. The cached stats are NOT reset, so every record
+                // will be observed a second time — rebuild the cache
+                // (--import) to recover clean counts.
+                warn!(year, offset, len, "log truncated; rescanning from start, counts will double unless stats are rebuilt");
+                0
+            },
             Some(offset) => offset,
             None => 0,
         };
@@ -168,12 +191,16 @@ pub fn scan(
         let mut pos = resume_at;
         let mut lenbuf = [0; 4];
         let mut buf = Vec::new();
+        let mut skip_to_eof = false;
 
         loop {
             match file.read(&mut lenbuf) {
                 Ok(0) => break,
                 Ok(n) if n < 4 => {
+                    // a partial length prefix cannot be skipped; let the
+                    // offset fall to EOF so the scan does not freeze on it
                     warn!(year, pos, n, "truncated record length prefix");
+                    skip_to_eof = true;
                     break;
                 }
                 Ok(_) => {},
@@ -182,18 +209,27 @@ pub fn scan(
             }
 
             let len = u32::from_le_bytes(lenbuf) as usize;
+            if len > MAX_RECORD {
+                warn!(year, pos, len, "record length out of range");
+                skip_to_eof = true;
+                break;
+            }
             buf.clear();
             buf.resize(len, 0);
             if let Err(err) = file.read_exact(&mut buf) {
-                warn!(year, pos, ?err, "truncated record body");
-                break;
+                // the declared length is known: skip past the partial record
+                // so a crash-truncated file does not freeze the scan
+                warn!(year, pos, ?err, "truncated record body; skipping it");
+                pos += 4 + len as u64;
+                continue;
             }
 
             let record: Record = match cbor4ii::serde::from_slice(&buf) {
                 Ok(record) => record,
                 Err(err) => {
-                    warn!(year, pos, ?err, "corrupted record");
-                    break;
+                    warn!(year, pos, ?err, "corrupted record; skipping it");
+                    pos += 4 + len as u64;
+                    continue;
                 }
             };
 
@@ -209,7 +245,19 @@ pub fn scan(
                             command: start.command.into(),
                             code: Some(end.code),
                             selected: start.selected.is_some(),
+                            session: Some(Arc::from(start.session_id.as_str())),
                         });
+                    } else if end.start_offset >= resume_at {
+                        // the Start should have been inside this scan's
+                        // window but isn't: a corrupted or skipped record
+                        warn!(year, start_offset = end.start_offset,
+                            "end record without a matching start");
+                    } else {
+                        // the Start was consumed by an earlier scan; the
+                        // live observe already counted this completion, or
+                        // the pair spans a year boundary
+                        debug!(year, start_offset = end.start_offset,
+                            "end record without a matching start");
                     }
                 }
             }
@@ -217,20 +265,36 @@ pub fn scan(
             pos += 4 + len as u64;
         }
 
-        // Starts never matched by an End never completed; emit them with no exit code
-        let mut unmatched: Vec<StartRecord> = starts.into_values().collect();
-        unmatched.sort_by_key(|start| start.time);
-        for start in unmatched {
-            on_event(Event {
-                time: start.time,
-                cwd: start.cwd.into_vec(),
-                command: start.command.into(),
-                code: None,
-                selected: start.selected.is_some(),
-            });
+        // A Start left unpaired at EOF never completed. A full scan counts
+        // it as an orphan with no exit code; an incremental scan runs while
+        // the daemon is live, where the command is most likely still running
+        // and its live EndExecute will observe the completion — emitting here
+        // as well would count the execution twice. The cost is that an orphan
+        // seen only in an incremental window goes uncounted.
+        if resume.is_none() {
+            let mut unmatched: Vec<StartRecord> = starts.into_values().collect();
+            unmatched.sort_by_key(|start| start.time);
+            for start in unmatched {
+                on_event(Event {
+                    time: start.time,
+                    cwd: start.cwd.into_vec(),
+                    command: start.command.into(),
+                    code: None,
+                    selected: start.selected.is_some(),
+                    session: Some(Arc::from(start.session_id.as_str())),
+                });
+            }
         }
 
-        offsets.insert(year, len);
+        // the consumed position, clamped to the real end of file: skipping
+        // a truncated or corrupted record pushes `pos` past the actual EOF,
+        // and an offset beyond it would trigger the "truncated file" branch
+        // (full rescan with a non-empty cache) on every restart, doubling
+        // the counts without bound. An unrecoverable prefix or an
+        // out-of-range length skips the file to EOF instead
+        let eof = file.metadata()?.len();
+        let consumed = if skip_to_eof { eof } else { pos.min(eof) };
+        offsets.insert(year, consumed);
     }
 
     Ok(offsets)

@@ -39,19 +39,27 @@ impl HistoryQueue {
         }
     }
 
-    // The most recently used commands, newest first
-    pub fn recent(&self, limit: usize) -> Vec<Arc<str>> {
+    pub fn is_empty(&self) -> bool {
+        self.nodes.len() == 0
+    }
+
+    // The most recent commands with arguments, newest first. Mirrors the
+    // training replay, which only observes commands with arguments, so the
+    // context features see the same population at inference.
+    pub fn recent_with_args(&self, limit: usize) -> Vec<&str> {
+        let mut recent = Vec::new();
         if limit == 0 {
-            return Vec::new();
+            return recent;
         }
 
-        let mut recent = Vec::new();
         let mut index = self.list.back();
-
         while let Some(id) = index {
-            recent.push(Arc::clone(&self.nodes[id]));
-            if recent.len() == limit {
-                break;
+            let command = &self.nodes[id];
+            if crate::stats::has_args(command) {
+                recent.push(command);
+                if recent.len() == limit {
+                    break;
+                }
             }
             index = self.list.prev_of(&self.nodes, id);
         }
@@ -59,7 +67,8 @@ impl HistoryQueue {
         recent
     }
 
-    // Return prefix matches ordered newest-first
+    // Return prefix matches ordered newest-first; argless commands are
+    // excluded to stay consistent with the index, which never stores them
     pub fn prefix_matches<'a>(&'a self, prefix: &str, limit: usize) -> Vec<&'a str> {
         if limit == 0 {
             return Vec::new();
@@ -69,7 +78,9 @@ impl HistoryQueue {
         let mut index = self.list.back();
 
         while let Some(id) = index {
-            if self.nodes[id].starts_with(prefix) {
+            if self.nodes[id].starts_with(prefix)
+                && crate::stats::has_args(&self.nodes[id])
+            {
                 matches.push(&self.nodes[id]);
                 if matches.len() == limit {
                     break;
@@ -89,10 +100,13 @@ mod test {
     #[test]
     fn test_empty_prefix_returns_recent_commands() {
         let mut queue = HistoryQueue::new(8);
-        queue.touch("alpha".into());
-        queue.touch("beta".into());
-        queue.touch("gamma".into());
+        queue.touch("alpha one".into());
+        queue.touch("beta two".into());
+        queue.touch("gamma three".into());
+        // argless commands never enter suggestions
+        queue.touch("ls".into());
 
-        assert_eq!(queue.prefix_matches("", 10), vec!["gamma", "beta", "alpha"]);
+        assert_eq!(queue.prefix_matches("", 10),
+            vec!["gamma three", "beta two", "alpha one"]);
     }
 }
