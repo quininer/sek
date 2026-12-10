@@ -28,9 +28,11 @@ const DEFAULT_QUEUE_CAPACITY: usize = 4096;
 const QUEUE_CAPACITY_ENV: &str = "SEK_NEURAL_QUEUE_CAPACITY";
 const CANDIDATE_LIMIT: usize = 4096;
 // how strongly recency outweighs the ranking score when the prefix is empty
-const EMPTY_PREFIX_RECENCY: f32 = 1.5;
 const STALE_FAILURE_SECONDS: f64 = 3600.0;
 const FAILURE_PENALTY: f32 = 2.0;
+// a correction candidate must be at least this similar to the failed
+// command; the model then picks among those
+const FIX_SIM_THRESHOLD: f32 = 0.5;
 // heuristic blend weights: freq + recency + sim + 4 * session transition
 const HEUR_TRANS_WEIGHT: f32 = 4.0;
 const TAU_REC_MS: f64 = 14.0 * 86_400_000.0;
@@ -299,15 +301,14 @@ impl Session {
 }
 
 // heuristic score: log frequency + recency decay + similarity to recent
-// commands + session transition probability (weights tuned on real history).
-// Returns the score and the recency decay, which the empty-prefix bonus
-// reuses; the caller passes the stats the prefix scan already resolved
+// commands + session transition probability (weights tuned on real history);
+// the caller passes the stats the prefix scan already resolved
 fn heur_score(
     index: &Stats,
     name: &str,
     stats: &CommandStats,
     ctx: &QueryContext<'_>,
-) -> (f32, f32) {
+) -> f32 {
     let freq = ((1.0 + stats.count as f64).ln()
         / (1.0 + index.max_occurrences as f64).ln().max(1e-9)) as f32;
     let dt = (ctx.now - stats.last_run).as_millis().max(0) as f64;
@@ -316,7 +317,7 @@ fn heur_score(
     let trans = ctx.recent[..ctx.recent.len().min(RECENT_LIMIT)].iter()
         .map(|prev| index.trans_ratio(name, prev))
         .fold(0.0, f32::max);
-    (freq + rec + sim + HEUR_TRANS_WEIGHT * trans, rec)
+    freq + rec + sim + HEUR_TRANS_WEIGHT * trans
 }
 
 // remainder length for the tie-break: a prefix that matches nothing
@@ -326,9 +327,12 @@ fn remainder_len(name: &str, command: &str) -> usize {
     name.strip_prefix(command).map_or(name.len(), str::len)
 }
 
-// Rank candidates by reciprocal-rank fusion of the heuristic ranking and the
-// model ranking; ties break on prefix quality (exact match first, then shorter
-// remainder), then last run descending
+// Rank candidates for a prefix query by reciprocal-rank fusion of the
+// heuristic and model rankings; ties break on prefix quality (exact match
+// first, then shorter remainder), then last run descending. An empty query
+// is the model's next-command prediction when a model exists (it learns the
+// failure-correction behaviour from history); without one it is plain
+// last-run order.
 fn recommend<'a>(state: &'a State, session: &Session, command: &'a str, num: usize) -> Vec<&'a str> {
     if num == 0 {
         return Vec::new();
@@ -358,6 +362,9 @@ fn recommend<'a>(state: &'a State, session: &Session, command: &'a str, num: usi
         heur: f32,
         model: f32,
         last_run: Timestamp,
+        failed: bool,
+        success: u32,
+        fail_sim: f32,
         fused: f32,
     }
     let mut candidates: Vec<Candidate> = Vec::new();
@@ -369,24 +376,37 @@ fn recommend<'a>(state: &'a State, session: &Session, command: &'a str, num: usi
         Box::new(state.index.prefix(command, CANDIDATE_LIMIT))
     };
     for (name, stats) in scanned {
-        let (mut score, rec) = heur_score(&state.index, name, stats, &ctx);
-        if empty {
-            // no prefix signal: lean on recency
-            score += EMPTY_PREFIX_RECENCY * rec;
-        }
-        // an abandoned failure (latest run failed, not retried since) is stale noise
-        if stats.last_failure == Some(stats.last_run)
-            && (ctx.now - stats.last_run).as_millis_f64() > STALE_FAILURE_SECONDS * 1000.0
-        {
-            score -= FAILURE_PENALTY;
-        }
-        let model_score = state.model.as_ref()
-            .map_or(0.0, |model| model.score(&state.index.features(name, &ctx)));
+        // an empty query skips the heuristic score: with a model the
+        // fail_sim feature carries the correction signal for the failure
+        // gate below; without one the order is pure recency
+        let (score, model_score, fail_sim) = if empty {
+            let (model_score, fail_sim) = state.model.as_ref()
+                .map_or((0.0, 0.0), |model| {
+                    let feats = state.index.features(name, &ctx);
+                    (model.score(&feats), feats.fail_sim)
+                });
+            (0.0, model_score, fail_sim)
+        } else {
+            let mut score = heur_score(&state.index, name, stats, &ctx);
+            // an abandoned failure (latest run failed, not retried since)
+            // is stale noise
+            if stats.last_failure == Some(stats.last_run)
+                && (ctx.now - stats.last_run).as_millis_f64() > STALE_FAILURE_SECONDS * 1000.0
+            {
+                score -= FAILURE_PENALTY;
+            }
+            let model_score = state.model.as_ref()
+                .map_or(0.0, |model| model.score(&state.index.features(name, &ctx)));
+            (score, model_score, 0.0)
+        };
         candidates.push(Candidate {
             name,
             heur: score,
             model: model_score,
             last_run: stats.last_run,
+            failed: stats.last_failure == Some(stats.last_run),
+            success: stats.success,
+            fail_sim,
             fused: 0.0,
         });
     }
@@ -398,36 +418,74 @@ fn recommend<'a>(state: &'a State, session: &Session, command: &'a str, num: usi
     }
 
     let mut order: Vec<usize> = (0..candidates.len()).collect();
-    // without a model the second ranking would be a degenerate name order
-    // that cancels the heuristic signal, so it is skipped
-    let passes: &[usize] = if state.model.is_some() { &[1, 2] } else { &[1] };
-    for &score_idx in passes {
-        // equal scores consume ranks in the same order the final sort uses,
-        // so RRF monotonicity preserves the documented tie-breaks
+    if empty {
+        // history-recall base: newest first — the up-arrow lands on the
+        // last command
         order.sort_by(|&a, &b| {
             let (x, y) = (&candidates[a], &candidates[b]);
-            match score_idx {
-                1 => y.heur.partial_cmp(&x.heur),
-                _ => y.model.partial_cmp(&x.model),
-            }.unwrap_or(cmp::Ordering::Equal)
+            y.last_run.cmp(&x.last_run).then(x.name.cmp(y.name))
+        });
+        // with a model, a command that just failed without ever succeeding
+        // is the "fix it" moment: lift the model's best correction — the
+        // highest-scoring candidate that shares tokens with the failed
+        // anchor (fail_sim > 0) and has not itself failed last. The model's
+        // fail_sim × exit weights decide what a good correction is, and the
+        // directory context is a learned feature rather than a hard filter.
+        // Without a model, plain recency stands
+        if let Some(&anchor) = order.first()
+            && state.model.is_some()
+            && candidates[anchor].failed
+            && candidates[anchor].success == 0
+        {
+            let best = order.iter().copied()
+                .filter(|&i| i != anchor
+                    && !candidates[i].failed
+                    && candidates[i].fail_sim >= FIX_SIM_THRESHOLD)
+                .max_by(|&x, &y| {
+                    candidates[x].model.partial_cmp(&candidates[y].model)
+                        .unwrap_or(cmp::Ordering::Equal)
+                });
+            if let Some(fix) = best {
+                let pos = order.iter().position(|&i| i == fix).unwrap();
+                order.remove(pos);
+                let anchor = order.remove(0);
+                order.insert(0, fix);
+                order.insert(1, anchor);
+            }
+        }
+    } else {
+        // prefix query: RRF fusion of the heuristic and model rankings;
+        // without a model the second ranking would be a degenerate name
+        // order that cancels the heuristic signal, so it is skipped
+        let passes: &[usize] = if state.model.is_some() { &[1, 2] } else { &[1] };
+        for &score_idx in passes {
+            // equal scores consume ranks in the same order the final sort uses,
+            // so RRF monotonicity preserves the documented tie-breaks
+            order.sort_by(|&a, &b| {
+                let (x, y) = (&candidates[a], &candidates[b]);
+                match score_idx {
+                    1 => y.heur.partial_cmp(&x.heur),
+                    _ => y.model.partial_cmp(&x.model),
+                }.unwrap_or(cmp::Ordering::Equal)
+                    .then(remainder_len(x.name, command)
+                        .cmp(&remainder_len(y.name, command)))
+                    .then(y.last_run.cmp(&x.last_run))
+                    .then(x.name.cmp(y.name))
+            });
+            for (rank, &i) in order.iter().enumerate() {
+                candidates[i].fused += 1.0 / (RRF_K + rank as f32);
+            }
+        }
+
+        order.sort_by(|&a, &b| {
+            let (x, y) = (&candidates[a], &candidates[b]);
+            y.fused.partial_cmp(&x.fused).unwrap_or(cmp::Ordering::Equal)
                 .then(remainder_len(x.name, command)
                     .cmp(&remainder_len(y.name, command)))
                 .then(y.last_run.cmp(&x.last_run))
                 .then(x.name.cmp(y.name))
         });
-        for (rank, &i) in order.iter().enumerate() {
-            candidates[i].fused += 1.0 / (RRF_K + rank as f32);
-        }
     }
-
-    order.sort_by(|&a, &b| {
-        let (x, y) = (&candidates[a], &candidates[b]);
-        y.fused.partial_cmp(&x.fused).unwrap_or(cmp::Ordering::Equal)
-            .then(remainder_len(x.name, command)
-                .cmp(&remainder_len(y.name, command)))
-            .then(y.last_run.cmp(&x.last_run))
-            .then(x.name.cmp(y.name))
-    });
     order.truncate(num);
 
     order.into_iter().map(|i| candidates[i].name).collect()
@@ -690,4 +748,78 @@ async fn send_msg(
 {
     serialize_msg(buf, request_id, data)?;
     send_buf(stream, buf).await
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn event(command: &str, time_ms: i64, code: i32, cwd: &[u8]) -> Event {
+        Event {
+            time: Timestamp::from_millisecond(time_ms).unwrap(),
+            cwd: cwd.to_vec(),
+            command: command.into(),
+            code: Some(code),
+            selected: false,
+            session: Some("s1".into()),
+        }
+    }
+
+    fn state(events: &[(&str, i64, i32, &[u8])]) -> State {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-recommend");
+        let history_dir = root.join("history");
+        let cache_dir = root.join("cache");
+        let store = HistoryStore::open(history_dir.clone()).unwrap();
+        let mut index = Stats::default();
+        for &(command, time_ms, code, cwd) in events {
+            index.observe(&event(command, time_ms, code, cwd));
+        }
+        State {
+            history_dir,
+            cache_dir,
+            store,
+            queue: HistoryQueue::new(8),
+            index,
+            model: None,
+        }
+    }
+
+    fn session(cwd: &[u8]) -> Session {
+        Session {
+            session_id: "s1".into(),
+            cwd: cwd.to_vec(),
+            envs: Vec::new(),
+            running: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn empty_query_is_pure_recency_without_a_model() {
+        let dir = b"/work/repo";
+        let state = state(&[
+            ("jj bookmark move master --to @-", 0, 0, dir),
+            ("git status", 1000, 0, dir),
+            ("jj bookmark move master --to @_", 2000, 1, dir),
+        ]);
+        // newest first regardless of the failure: the correction behaviour
+        // belongs to the model, not to the no-model fallback
+        let got = recommend(&state, &session(dir), "", 3);
+        assert_eq!(got, vec![
+            "jj bookmark move master --to @_",
+            "git status",
+            "jj bookmark move master --to @-",
+        ]);
+    }
+
+    #[test]
+    fn empty_query_follows_recency_when_the_latest_succeeded() {
+        let dir = b"/work/repo";
+        let state = state(&[
+            ("jj bookmark move master --to @-", 0, 0, dir),
+            ("git status", 1000, 0, dir),
+        ]);
+        let got = recommend(&state, &session(dir), "", 2);
+        assert_eq!(got, vec!["git status", "jj bookmark move master --to @-"]);
+    }
+
 }

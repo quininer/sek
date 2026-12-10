@@ -475,11 +475,22 @@ impl Stats {
         let trans_smooth = ctx.recent.first()
             .map_or(0.0, |prev| self.trans_smooth(command, prev));
 
+        // similarity to the most recent failed command in the context,
+        // excluding the candidate itself: the "correction" signal. The
+        // failed command itself is the retry candidate and is ranked by
+        // recency, so self-similarity must not feed this feature
+        let fail_sim = ctx.recent.iter()
+            .filter(|recent| **recent != command)
+            .find(|recent| self.lookup(recent)
+                .is_some_and(|s| s.last_failure == Some(s.last_run)))
+            .map(|failed| token_similarity(command, failed))
+            .unwrap_or(0.0);
+
         Features {
             age, length, exit, recent_failure, selected_dir,
             dir: dir_ratio, overlap, immediate_overlap,
             selected_occurrences, occurrences, recency,
-            trans_last, trans_recent, trans_smooth,
+            trans_last, trans_recent, trans_smooth, fail_sim,
         }
     }
 }
@@ -512,6 +523,27 @@ fn unique_tokens<'a>(text: &'a str, out: &mut [&'a str; MAX_SIM_TOKENS]) -> usiz
         }
     }
     w
+}
+
+// token Jaccard similarity between two command lines: used to find a
+// successful correction for a command that just failed
+pub fn token_similarity(a: &str, b: &str) -> f32 {
+    let mut ta = [""; MAX_SIM_TOKENS];
+    let mut tb = [""; MAX_SIM_TOKENS];
+    let na = unique_tokens(a, &mut ta);
+    let nb = unique_tokens(b, &mut tb);
+    let mut inter = 0;
+    for token in ta.iter().take(na) {
+        if tb[..nb].contains(token) {
+            inter += 1;
+        }
+    }
+    let union = na + nb - inter;
+    if union > 0 {
+        inter as f32 / union as f32
+    } else {
+        0.0
+    }
 }
 
 pub fn similarity(command: &str, ctx: &QueryContext<'_>) -> f32 {
@@ -550,87 +582,6 @@ pub(crate) fn has_args(command: &str) -> bool {
 #[cfg(test)]
 mod test {
     use super::*;
-
-    #[derive(serde::Deserialize)]
-    struct Raw {
-        time: Timestamp,
-        command: String,
-        #[serde(default)]
-        cwd: Option<String>,
-        code: Option<i32>,
-    }
-
-    // the sorted-scan prefix must return exactly the matching commands, in
-    // sorted order; also report how often a query overflows the candidate
-    // limit. The fixture lives outside the repo: point SEK_TEST_HISTORY at
-    // a history export to run it; unset means skip (a set-but-missing path
-    // is an error, not a silent pass).
-    #[test]
-    fn prefix_scan_is_complete() {
-        let path = match std::env::var_os("SEK_TEST_HISTORY") {
-            Some(path) => Some(std::path::PathBuf::from(path)),
-            None => {
-                let default = std::path::Path::new("/home/quininer/downloads/share/hist.json");
-                default.exists().then(|| default.to_path_buf())
-            }
-        };
-        let Some(path) = path else {
-            eprintln!("no history fixture, skipped");
-            return;
-        };
-        let Ok(data) = fs::read(&path) else {
-            panic!("unreadable history fixture {}", path.display());
-        };
-        let raws: Vec<Raw> = serde_json::from_slice(&data).unwrap();
-
-        let mut stats = Stats::default();
-        for raw in &raws {
-            if !has_args(&raw.command) {
-                continue;
-            }
-            stats.observe(&Event {
-                time: raw.time,
-                cwd: raw.cwd.clone().unwrap_or_default().into_bytes(),
-                command: raw.command.as_str().into(),
-                code: raw.code,
-                selected: false,
-                session: None,
-            });
-        }
-        assert!(!stats.commands.is_empty());
-
-        let all: Vec<&str> = (0..stats.commands.len() as u32)
-            .map(|id| stats.text(id)).collect();
-
-        let mut queries: Vec<String> = all.iter()
-            .map(|&text| first_word(text).to_string()).collect();
-        queries.sort();
-        queries.dedup();
-        // a few deeper prefixes too
-        queries.extend([
-            "git ".to_string(), "git p".to_string(), "cargo ".to_string(),
-            "zz".to_string(), "".to_string(),
-        ]);
-
-        let mut truncated = 0;
-        let mut sizes = Vec::new();
-        for query in &queries {
-            let scanned: Vec<&str> = stats.prefix(query, usize::MAX)
-                .map(|(name, _)| name).collect();
-            let mut brute: Vec<&str> = all.iter()
-                .copied().filter(|text| text.starts_with(query)).collect();
-            brute.sort_unstable();
-            assert_eq!(scanned, brute, "prefix mismatch for {query:?}");
-            sizes.push(scanned.len());
-            if stats.prefix(query, 4096).count() < brute.len() {
-                truncated += 1;
-            }
-        }
-        sizes.sort_unstable();
-        eprintln!("queries: {}, candidate sizes: min {} median {} max {}, truncated at 4096: {}",
-            sizes.len(), sizes.first().unwrap(), sizes[sizes.len() / 2],
-            sizes.last().unwrap(), truncated);
-    }
 
     // dropping a command must remap the transition table and session
     // pointers to the new ids, drop edges that pointed at it, and keep

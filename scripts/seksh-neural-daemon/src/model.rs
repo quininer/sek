@@ -2,8 +2,8 @@ use std::fs;
 use std::path::Path;
 use anyhow::Context;
 
-pub const MODEL_VERSION: u32 = 2;
-pub const FEATURES: usize = 14;
+pub const MODEL_VERSION: u32 = 3;
+pub const FEATURES: usize = 15;
 // base features plus all pairwise products (including squares)
 pub const EXPANDED: usize = FEATURES + FEATURES * (FEATURES + 1) / 2;
 
@@ -23,6 +23,9 @@ pub struct Features {
     pub trans_last: f32,
     pub trans_recent: f32,
     pub trans_smooth: f32,
+    // similarity to the most recent failed command in the context, excluding
+    // the candidate itself: the "correction" signal
+    pub fail_sim: f32,
 }
 
 impl Features {
@@ -31,7 +34,7 @@ impl Features {
             self.age, self.length, self.exit, self.recent_failure,
             self.selected_dir, self.dir, self.overlap, self.immediate_overlap,
             self.selected_occurrences, self.occurrences, self.recency,
-            self.trans_last, self.trans_recent, self.trans_smooth,
+            self.trans_last, self.trans_recent, self.trans_smooth, self.fail_sim,
         ]
     }
 }
