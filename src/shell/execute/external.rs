@@ -119,7 +119,8 @@ impl Default for Morgue {
 
 impl Morgue {
     pub fn spawn(&self, cmd: &mut Command, leader: Option<&Leader>) -> io::Result<Child> {
-        #[cfg(unix)] {
+        #[cfg(unix)]
+        let fresh = {
             use std::os::unix::process::CommandExt;
             use crate::util::restore_child_signals;
 
@@ -127,12 +128,19 @@ impl Morgue {
                 .map(|leader| leader.pgid.get().unwrap_or_default())
                 .unwrap_or(self.pgid);
 
-            cmd.as_std_mut().process_group(pgid);
-            let new_group = pgid == 0;
+            // A process group survives only while it has unreaped members. A
+            // sequential chain reaps each command before starting the next, so
+            // the group left behind may already be gone, and joining it would
+            // fail with EPERM. Start a fresh group instead, and let the leader
+            // follow it.
+            let fresh = pgid == 0
+                || (pgid != self.pgid && unsafe { libc::killpg(pgid, 0) } != 0);
+
+            cmd.as_std_mut().process_group(if fresh { 0 } else { pgid });
 
             unsafe {
                 cmd.as_std_mut().pre_exec(move || {
-                    if new_group {
+                    if fresh {
                         libc::tcsetpgrp(libc::STDIN_FILENO, libc::getpid());
                     }
 
@@ -141,13 +149,15 @@ impl Morgue {
                     Ok(())
                 });
             }
-        }
+
+            fresh
+        };
 
         let child = cmd.spawn();
 
         #[cfg(unix)] {
             if let Some(leader) = leader
-                && leader.pgid.get().is_none()
+                && fresh
             {
                 let pgid = child
                     .as_ref()
