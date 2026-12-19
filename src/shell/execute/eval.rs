@@ -328,6 +328,8 @@ impl syntax::Chain {
                     } else {
                         spawn_and_push(shell_cmd, shell, &mut push).await
                     }
+                } else if let Some(chain) = chain.as_ref() {
+                    Box::pin(chain.eval_skipped(shell, input, shell_cmd, status, push)).await
                 } else {
                     Ok(status)
                 }
@@ -341,10 +343,66 @@ impl syntax::Chain {
                     } else {
                         spawn_and_push(shell_cmd, shell, &mut push).await
                     }
+                } else if let Some(chain) = chain.as_ref() {
+                    Box::pin(chain.eval_skipped(shell, input, shell_cmd, status, push)).await
                 } else {
                     Ok(status)
                 }
             }
+        }
+    }
+
+    // The command before this chain node was skipped; the and-or list keeps
+    // its status, so later || and ; still take part, while a pipeline gated
+    // off stays gated off as a whole.
+    async fn eval_skipped(self, shell: &Shell, input: &str, prev_cmd: ShellCommand, status: ExitStatus, mut push: Option<Push<'_>>)
+        -> anyhow::Result<ExitStatus>
+    {
+        let kind = self.kind(&shell.parser);
+        let subshell = self.command(&shell.parser);
+
+        let take = match kind {
+            ChainKind::Then => true,
+            ChainKind::AndIf => status.success(),
+            ChainKind::OrIf => !status.success(),
+            ChainKind::Pipe(_) => false,
+        };
+
+        let mut osbuf = <SmallVec<[u8; 32]>>::new();
+        let mut push_cmd = |osstr: &[u8]| {
+            osbuf.extend_from_slice(osstr);
+            Ok(())
+        };
+        subshell.exe(&shell.parser)
+            .eval(shell, input, &mut push_cmd).await?;
+
+        if osbuf.is_empty() {
+            anyhow::bail!("the expanded command was empty");
+        }
+
+        let mut shell_cmd = ShellCommand::new(shell, &osbuf, prev_cmd.leader())?;
+        let mut cmd_push = |osstr: &[u8]| shell_cmd.push(osstr);
+
+        for arg in subshell.args(&shell.parser) {
+            Box::pin(arg.eval(shell, input, &mut cmd_push)).await?;
+        }
+
+        for redirect in subshell.redirect(&shell.parser) {
+            Box::pin(redirect.eval(shell, input, &mut shell_cmd)).await?;
+        }
+
+        let chain = subshell.chain(&shell.parser);
+
+        if take {
+            if let Some(chain) = chain.as_ref() {
+                Box::pin(chain.eval(shell, input, shell_cmd, push)).await
+            } else {
+                spawn_and_push(shell_cmd, shell, &mut push).await
+            }
+        } else if let Some(chain) = chain.as_ref() {
+            Box::pin(chain.eval_skipped(shell, input, shell_cmd, status, push)).await
+        } else {
+            Ok(status)
         }
     }
 }
