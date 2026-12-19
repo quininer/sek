@@ -270,6 +270,19 @@ impl State<'_> {
                 // a subshell whose command has not been typed yet is an empty
                 // one, not a syntax error, while it is being typed
                 if self.incomplete && self.is_subshell {
+                    // the empty command still needs a well-formed exe node
+                    let exe = self.nodes.alloc(Node::Argument(syntax::Argument {
+                        span: 0..0,
+                        list: self.null
+                    }));
+
+                    let cmd = matches2!(&mut self.nodes[node_id], Node::Command)
+                        .ok_or_else(|| ParseFailed {
+                            span: None,
+                            kind: ErrorKind::Unreachable
+                        })?;
+                    cmd.exe = exe;
+
                     return Ok(node_id);
                 }
 
