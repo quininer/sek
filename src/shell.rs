@@ -48,12 +48,12 @@ impl Shell {
             .unwrap_or_else(|| env.projdir.config_dir().join("config"));
         let config = config::load(&mut env, &confpath)
             .inspect_err(|err| {
-                let _ = warn(&term, "config load failed", &err);
+                let _ = warn(&term, "config load failed", err);
             })
             .unwrap_or_else(|_| Config::with_confpath(confpath));
         let cache = cache::load(&config, &env)
             .inspect_err(|err| {
-                let _ = warn(&term, "cache load failed", &err);
+                let _ = warn(&term, "cache load failed", err);
             })
             .unwrap_or_default();
 

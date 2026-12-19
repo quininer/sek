@@ -524,7 +524,7 @@ where
     }
 }
 
-pub fn warn<T: TermTarget>(term: &T, msg: &str, err: &dyn fmt::Display) -> io::Result<()> {
+pub fn warn<T: TermTarget>(term: &T, msg: &str, err: &anyhow::Error) -> io::Result<()> {
     let mut term = term.access();
     queue!(
         term,
@@ -532,8 +532,19 @@ pub fn warn<T: TermTarget>(term: &T, msg: &str, err: &dyn fmt::Display) -> io::R
         style::Print(": "),
         style::Print(msg),
         style::Print(err),
-        style::Print("\r\n")
     )?;
+
+    // the top level alone hid the actual failure, e.g. the EPERM behind a
+    // plain "spawn failed"; print every cause on its own line
+    for cause in err.chain().skip(1) {
+        queue!(
+            term,
+            style::Print("\r\n  caused by: "),
+            style::Print(cause),
+        )?;
+    }
+
+    queue!(term, style::Print("\r\n"))?;
     term.flush()
 }
 
